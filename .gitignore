@@ -1,0 +1,12 @@
+node_modules/
+.vercel/
+.playwright-browsers/
+.env
+.env.*
+!.env.example
+backend/*.db
+backend/*.db-shm
+backend/*.db-wal
+playwright-report/
+test-results/
+npm-debug.log*

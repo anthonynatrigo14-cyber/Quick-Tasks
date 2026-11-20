@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3efe5">
+    <meta name="description" content="Get small things done by people nearby.">
+    <title>Welcome to Quick Tasks</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+
+<body class="loginPage">
+
+    <div class="loginBox">
+
+        <div class="authBrand">
+            <span class="brandMark" aria-hidden="true">Q</span>
+            <div>
+                <p class="eyebrow">A GOOD NEIGHBORHOOD STARTS HERE</p>
+                <h1>Quick Tasks</h1>
+            </div>
+        </div>
+
+        <p class="loginSubtitle">
+            Get small things done by people nearby.
+        </p>
+
+
+        <!-- CREATE ACCOUNT -->
+
+        <div class="authSection">
+
+            <h2>Create Account</h2>
+
+            <label class="srOnly" for="username">Username</label>
+            <input
+                id="username"
+                type="text"
+                placeholder="Username"
+                autocomplete="username"
+                maxlength="20"
+            >
+
+            <label class="srOnly" for="email">Email</label>
+            <input
+                id="email"
+                type="email"
+                placeholder="Email"
+                autocomplete="email"
+            >
+
+            <label class="srOnly" for="password">Password</label>
+            <input
+                id="password"
+                type="password"
+                placeholder="Password"
+                autocomplete="new-password"
+            >
+
+            <button id="createaccount" type="button">
+                Create Account
+            </button>
+
+            <p id="message" aria-live="polite"></p>
+
+        </div>
+
+
+        <div class="divider">
+            <span>Already have an account?</span>
+        </div>
+
+
+        <!-- LOGIN -->
+
+        <div class="authSection">
+
+            <h2>Log In</h2>
+
+            <label class="srOnly" for="loginEmail">Email</label>
+            <input
+                id="loginEmail"
+                type="email"
+                placeholder="Email"
+                autocomplete="email"
+            >
+
+            <label class="srOnly" for="loginPassword">Password</label>
+            <input
+                id="loginPassword"
+                type="password"
+                placeholder="Password"
+                autocomplete="current-password"
+            >
+
+            <button id="loginButton" type="button">
+                Log In
+            </button>
+
+            <p id="loginMessage" aria-live="polite"></p>
+
+        </div>
+
+    </div>
+
+
+    <script src="/app.js" defer></script>
+
+</body>
+
+</html>

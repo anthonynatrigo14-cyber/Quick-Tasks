@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3efe5">
+    <meta name="description" content="Find a little help nearby, or earn money by helping a neighbor.">
+    <title>Quick Tasks - Small jobs, nearby neighbors</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+
+<body>
+
+    <!-- HEADER -->
+
+    <header class="mainHeader">
+
+        <div class="brandLockup">
+            <span class="brandMark" aria-hidden="true">Q</span>
+            <div class="brandCopy">
+                <h1>Quick Tasks</h1>
+                <p id="welcomeMessage"></p>
+            </div>
+        </div>
+
+        <div class="headerRight">
+
+            <button
+                id="notificationsButton"
+                class="notificationButton"
+                type="button"
+                aria-label="Notifications"
+                onclick="toggleNotifications()"
+            >
+                <span aria-hidden="true">&#128276;</span>
+                <span id="notificationCount">0</span>
+            </button>
+
+            <button id="logoutButton" type="button">
+                Logout
+            </button>
+
+        </div>
+
+    </header>
+
+
+    <!-- NOTIFICATIONS -->
+
+    <div
+        id="notificationsPanel"
+        class="notificationsPanel hidden"
+    >
+
+        <h3>Notifications</h3>
+
+        <div id="notificationsList"></div>
+
+    </div>
+
+
+    <main class="pageShell">
+
+    <!-- INTRO -->
+
+    <section class="intro">
+
+        <div class="introCopy">
+            <p class="eyebrow">GOOD THINGS HAPPEN CLOSE TO HOME</p>
+            <h2>A little help<br>goes a long way.</h2>
+            <p>Share a small job with your neighborhood, or lend a hand and earn a little extra.</p>
+        </div>
+        <div class="introNote" aria-label="Quick Tasks is a local marketplace">
+            <span class="noteIcon" aria-hidden="true">&#10033;</span>
+            <p><strong>Made for nearby neighbors</strong><br>Real people. Helpful little jobs.</p>
+        </div>
+
+    </section>
+
+
+    <!-- POST TASK -->
+
+    <section class="postTaskBox">
+
+        <div class="formHeading">
+            <span class="sectionMark" aria-hidden="true">01</span>
+            <div>
+                <h2>What could you use a hand with?</h2>
+                <p>Post a task and let a neighbor take it from here.</p>
+            </div>
+        </div>
+
+        <label class="srOnly" for="TaskName">Task name</label>
+        <input
+            id="TaskName"
+            type="text"
+            placeholder="Task name"
+            maxlength="60"
+        >
+
+        <label class="srOnly" for="taskDescription">Task description</label>
+        <textarea
+            id="taskDescription"
+            placeholder="Describe the task in detail..."
+            maxlength="500"
+        ></textarea>
+
+        <div class="inputRow">
+
+            <label class="srOnly" for="taskPay">Amount you will pay in dollars</label>
+            <input
+                id="taskPay"
+                type="number"
+                min="0"
+                step="0.01"
+                placeholder="How much are you willing to pay?"
+            >
+
+            <label class="srOnly" for="taskLocation">Task location</label>
+            <input
+                id="taskLocation"
+                type="text"
+                placeholder="Where is the task located?"
+                maxlength="100"
+            >
+
+        </div>
+
+
+        <label class="srOnly" for="taskCategory">Task category</label>
+        <select id="taskCategory">
+
+            <option value="Other">
+                Select a category
+            </option>
+
+            <option value="Moving">
+                Moving
+            </option>
+
+            <option value="Yard Work">
+                Yard Work
+            </option>
+
+            <option value="Cleaning">
+                Cleaning
+            </option>
+
+            <option value="Delivery">
+                Delivery
+            </option>
+
+            <option value="Tutoring">
+                Tutoring
+            </option>
+
+            <option value="Technology">
+                Technology
+            </option>
+
+            <option value="Pet Care">
+                Pet Care
+            </option>
+
+            <option value="Other">
+                Other
+            </option>
+
+        </select>
+
+
+        <button
+            class="postTaskButton"
+            type="button"
+            onclick="postTask()"
+        >
+            Post Task
+        </button>
+
+    </section>
+
+
+    <!-- TASK CONTROLS -->
+
+    <section class="taskControls">
+
+        <label class="srOnly" for="taskSearch">Search tasks</label>
+        <input
+            id="taskSearch"
+            type="text"
+            placeholder="Search nearby tasks..."
+            oninput="displayTasks()"
+        >
+
+
+        <select
+            id="categoryFilter"
+            onchange="displayTasks()"
+        >
+
+            <option value="all">
+                All Categories
+            </option>
+
+            <option value="Moving">
+                Moving
+            </option>
+
+            <option value="Yard Work">
+                Yard Work
+            </option>
+
+            <option value="Cleaning">
+                Cleaning
+            </option>
+
+            <option value="Delivery">
+                Delivery
+            </option>
+
+            <option value="Tutoring">
+                Tutoring
+            </option>
+
+            <option value="Technology">
+                Technology
+            </option>
+
+            <option value="Pet Care">
+                Pet Care
+            </option>
+
+            <option value="Other">
+                Other
+            </option>
+
+        </select>
+
+
+        <select
+            id="sortTasks"
+            onchange="displayTasks()"
+        >
+
+            <option value="newest">
+                Newest
+            </option>
+
+            <option value="highest">
+                Highest Pay
+            </option>
+
+            <option value="lowest">
+                Lowest Pay
+            </option>
+
+        </select>
+
+    </section>
+
+
+    <!-- FILTERS -->
+
+    <section class="filterSection">
+
+        <button
+            class="filterButton activeFilter"
+            type="button"
+            data-filter="all"
+        >
+            All Tasks
+        </button>
+
+        <button
+            class="filterButton"
+            type="button"
+            data-filter="available"
+        >
+            Available
+        </button>
+
+        <button
+            class="filterButton"
+            type="button"
+            data-filter="accepted"
+        >
+            Accepted
+        </button>
+
+        <button
+            class="filterButton"
+            type="button"
+            data-filter="completed"
+        >
+            Completed
+        </button>
+
+        <button
+            class="filterButton"
+            type="button"
+            data-filter="my"
+        >
+            My Tasks
+        </button>
+
+    </section>
+
+
+    <!-- TASKS -->
+
+    <section class="taskSection">
+
+        <div class="sectionHeading">
+
+            <h2 id="taskSectionTitle">
+                All Tasks
+            </h2>
+
+            <span id="taskCount"></span>
+
+        </div>
+
+        <div id="tasks"></div>
+        <button id="loadMoreTasks" class="loadMoreButton hidden" type="button">Show more tasks</button>
+
+    </section>
+
+
+    <!-- PROFILE -->
+
+    <section class="profileSection">
+
+        <div class="sectionHeading">
+            <h2>My neighborhood profile</h2>
+            <span class="sectionHint">A little about you</span>
+        </div>
+
+        <div class="profileCard">
+
+            <div
+                class="profileAvatar"
+                id="profileAvatar"
+            >
+                ?
+            </div>
+
+            <h3 id="profileUsername">
+                Username
+            </h3>
+
+            <p id="profileEmail">
+                Email
+            </p>
+
+            <p id="profileBio">
+                No bio yet.
+            </p>
+
+
+            <div class="profileStats">
+
+                <div class="profileStat">
+                    <strong id="postedCount">0</strong>
+                    <span>Posted</span>
+                </div>
+
+                <div class="profileStat">
+                    <strong id="acceptedCount">0</strong>
+                    <span>Accepted</span>
+                </div>
+
+                <div class="profileStat">
+                    <strong id="completedCount">0</strong>
+                    <span>Completed</span>
+                </div>
+
+                <div class="profileStat">
+                    <strong id="ratingDisplay">New</strong>
+                    <span>Rating</span>
+                </div>
+
+            </div>
+
+
+            <label class="srOnly" for="profileBioInput">Your profile bio</label>
+            <textarea
+                id="profileBioInput"
+                placeholder="Write a short bio..."
+                maxlength="200"
+            ></textarea>
+
+
+            <button
+                class="saveProfileButton"
+                onclick="saveProfile()"
+            >
+                Save Profile
+            </button>
+
+        </div>
+
+    </section>
+
+
+    <!-- MESSAGES -->
+
+    <section id="conversationPanel" class="messagesSection hidden">
+
+        <div class="messagesHeader">
+
+            <div>
+                <h2>Messages</h2>
+
+                <p id="currentConversation">
+                    Select an accepted task to start messaging.
+                </p>
+            </div>
+
+            <button
+                id="closeConversationButton"
+            >
+                Close
+            </button>
+
+        </div>
+
+
+        <div id="messages">
+
+            <p class="emptyMessage">
+                No conversation selected.
+            </p>
+
+        </div>
+
+
+        <div class="messageInputArea">
+
+            <label class="srOnly" for="messageInput">Type a message...</label>
+            <input
+                type="text"
+                id="messageInput"
+                placeholder="Type a message..."
+                maxlength="500"
+                onkeydown="handleMessageKey(event)"
+            >
+
+            <button onclick="sendMessage()">
+                Send
+            </button>
+
+        </div>
+
+    </section>
+
+    </main>
+
+    <!-- VIEW PROFILE MODAL -->
+
+    <div
+        id="profileModal"
+        class="modal hidden"
+    >
+
+        <div class="modalContent">
+
+            <button
+                class="modalClose"
+                onclick="closeProfileModal()"
+            >
+                <span aria-hidden="true">&times;</span>
+            </button>
+
+            <div
+                class="profileAvatar largeAvatar"
+                id="viewProfileAvatar"
+            >
+                ?
+            </div>
+
+            <h2 id="viewProfileUsername">
+                Username
+            </h2>
+
+            <p id="viewProfileBio">
+                No bio yet.
+            </p>
+
+            <div class="viewProfileStats">
+
+                <div>
+                    <strong id="viewPostedCount">0</strong>
+                    <span>Posted</span>
+                </div>
+
+                <div>
+                    <strong id="viewCompletedCount">0</strong>
+                    <span>Completed</span>
+                </div>
+
+                <div>
+                    <strong id="viewRating">New</strong>
+                    <span>Rating</span>
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <!-- RATING MODAL -->
+
+    <div
+        id="ratingModal"
+        class="modal hidden"
+    >
+
+        <div class="modalContent">
+
+            <button
+                class="modalClose"
+                onclick="closeRatingModal()"
+            >
+                <span aria-hidden="true">&times;</span>
+            </button>
+
+            <h2>Rate This User</h2>
+
+            <p id="ratingTaskName"></p>
+
+            <div class="ratingButtons">
+
+                <button type="button" onclick="submitRating(1)">1 &#9733;</button>
+                <button type="button" onclick="submitRating(2)">2 &#9733;</button>
+                <button type="button" onclick="submitRating(3)">3 &#9733;</button>
+                <button type="button" onclick="submitRating(4)">4 &#9733;</button>
+                <button type="button" onclick="submitRating(5)">5 &#9733;</button>
+
+            </div>
+
+        </div>
+
+    </div>
+
+
+    <script src="/app.js" defer></script>
+
+</body>
+
+</html>
