@@ -1,5 +1,7 @@
 # Quick Tasks
 
+This is the repository for the Quick Tasks app.
+
 Quick Tasks is a small local marketplace. Someone posts a nearby job; another person accepts it, messages the poster, completes it, and can receive a rating.
 
 **Live website:** [quick-tasks-seven.vercel.app](https://quick-tasks-seven.vercel.app/)
