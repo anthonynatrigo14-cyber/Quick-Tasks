@@ -42,6 +42,12 @@ The Turso variables are intentionally not enabled for Preview. Preview deploymen
 
 The hosted database starts empty. The first request to `/api/tasks` creates the tables. This keeps the users, password hashes, and tasks in your computer's local database private. To check the live service, open [the health endpoint](https://quick-tasks-seven.vercel.app/api/health) and [the task API](https://quick-tasks-seven.vercel.app/api/tasks); the second should return an empty task list at first.
 
+### Accept card payments through Squarespace
+
+Create a **flexible amount Squarespace Pay Link** with card payments enabled, then set `SQUARESPACE_PAYMENT_URL` to its HTTPS URL in the deployment environment (and locally in `.env` if needed). When a task is completed, its poster sees a **Pay $X by card** button that opens the Squarespace checkout. The poster enters the displayed task amount at checkout. Squarespace Pay Links require an eligible Squarespace plan and a connected payment processor.
+
+This is a hosted checkout handoff: Quick Tasks does not receive payment confirmation or mark tasks as paid, and the Squarespace merchant receives the funds. Set up payout arrangements with the task worker separately. Squarespace does not currently provide this app with a way to automatically prefill and reconcile each marketplace task's amount.
+
 ### Deploy future changes with GitHub
 
 This is the easiest way to update the live site later. Each push to the production branch can trigger a new deployment.

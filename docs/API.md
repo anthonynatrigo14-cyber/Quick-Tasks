@@ -16,6 +16,7 @@ The browser and Express server share one website origin. All API routes begin wi
 | Method and path | Login required | Purpose |
 | --- | --- | --- |
 | `GET /api/health` | No | Check that the server is running. |
+| `GET /api/payments/config` | No | Return whether a Squarespace card payment link is configured. |
 | `POST /api/auth/register` | No | Create an account. Body: `{ "username", "email", "password" }`. |
 | `POST /api/auth/login` | No | Start a session. Body: `{ "email", "password" }`. |
 | `GET /api/auth/me` | Yes | Return the signed-in user. |
@@ -29,8 +30,14 @@ The browser and Express server share one website origin. All API routes begin wi
 | `GET /api/users/profile` | Yes | Read your own profile and activity totals. |
 | `PUT /api/users/profile` | Yes | Update your bio. Body: `{ "bio" }`. |
 | `GET /api/users/:username` | No | Read a public profile. |
+| `PUT /api/users/profile/avatar` | Yes | Set or replace your profile photo. Send the image file as the raw request body with `Content-Type: image/jpeg`, `image/png`, or `image/webp`; the limit is 256 KB. |
+| `DELETE /api/users/profile/avatar` | Yes | Remove your profile photo. |
+| `GET /api/users/:username/avatar` | No | Read a public profile photo. Returns the image bytes or `404` if the user has no photo. |
+| `GET /api/conversations` | Yes | List conversations for tasks the current user posted or accepted, with the latest message in each. |
 | `POST /api/messages` | Yes | Send a message. Body: `{ "taskId", "message" }`. |
+| `POST /api/messages/:taskId/image` | Yes | Send a photo in a conversation. Send the image file as the raw request body with `Content-Type: image/jpeg`, `image/png`, or `image/webp`; the limit is 700 KB. |
 | `GET /api/messages/:taskId` | Yes | Read messages for a task you posted or accepted. |
+| `GET /api/messages/:taskId/:messageId/image` | Yes | Read a photo sent in that conversation. Only the task poster or accepted worker can read it. |
 | `GET /api/notifications` | Yes | List the current user's notifications. |
 | `PUT /api/notifications/:id/read` | Yes | Mark one of your notifications as read. |
 | `POST /api/ratings` | Yes | Rate the other participant after a task is complete. Body: `{ "taskId", "ratedUserId", "rating", "comment?" }`. |
@@ -40,6 +47,10 @@ The task list returns `{ "success": true, "tasks": [], "pagination": { "page": 1
 
 ## Safety checks
 
+Task records include their creation time. The website displays this date and time using the viewer's local time zone.
+
 The server validates input before writing it. Database constraints provide a second check for task amounts, task status changes, message length, rating ranges, case-insensitive account uniqueness, and task/user references. Accept and complete operations use a database transaction so two people cannot both claim the same available task.
 
 Signup and login are limited to 20 attempts per IP in 15 minutes. The counter is stored in SQLite or Turso so separate Vercel instances share the same limit. The app stores a keyed hash of the IP-based limiter key rather than the raw key.
+
+Profile photos and message photos are compressed in the browser before upload, then stored in the existing SQLite or Turso database. The server checks the declared image type against the file signature and enforces the byte limits. Profile photos are public like the rest of a public profile. Message photos are only served to the two participants in that task's conversation.

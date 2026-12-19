@@ -39,6 +39,22 @@ const schema = `
         FOREIGN KEY (sender_id) REFERENCES users(id)
     );
 
+    CREATE TABLE IF NOT EXISTS user_profile_images (
+        user_id INTEGER PRIMARY KEY,
+        mime_type TEXT NOT NULL,
+        image_data BLOB NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS message_images (
+        message_id INTEGER PRIMARY KEY,
+        mime_type TEXT NOT NULL,
+        image_data BLOB NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS notifications (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL,
@@ -82,6 +98,18 @@ const schema = `
 
     CREATE INDEX IF NOT EXISTS auth_rate_limits_reset_at_idx
         ON auth_rate_limits(reset_at);
+
+    CREATE INDEX IF NOT EXISTS messages_task_id_id_idx
+        ON messages(task_id, id);
+
+    CREATE INDEX IF NOT EXISTS notifications_user_id_created_at_idx
+        ON notifications(user_id, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS tasks_posted_by_id_idx
+        ON tasks(posted_by, id);
+
+    CREATE INDEX IF NOT EXISTS tasks_accepted_by_id_idx
+        ON tasks(accepted_by, id);
 
     CREATE UNIQUE INDEX IF NOT EXISTS users_username_nocase_idx
         ON users(username COLLATE NOCASE);

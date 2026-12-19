@@ -13,6 +13,19 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === "production";
 const sessionSecret = process.env.SESSION_SECRET;
+const IMAGE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_PROFILE_IMAGE_BYTES = 256 * 1024;
+const MAX_MESSAGE_IMAGE_BYTES = 700 * 1024;
+const squarespacePaymentUrl = (() => {
+    const configuredUrl = String(process.env.SQUARESPACE_PAYMENT_URL || "").trim();
+    if (!configuredUrl) return null;
+    try {
+        const url = new URL(configuredUrl);
+        return url.protocol === "https:" ? url.toString() : null;
+    } catch {
+        return null;
+    }
+})();
 const authRateLimit = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 20,
@@ -129,6 +142,43 @@ async function createNotification(
     );
 }
 
+function readValidatedImage(req, maxBytes) {
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0 || req.body.length > maxBytes) {
+        return { error: `Choose an image smaller than ${Math.floor(maxBytes / 1024)} KB.` };
+    }
+
+    const declaredType = String(req.get("content-type") || "")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+    const bytes = req.body;
+    let detectedType = null;
+
+    if (
+        bytes.length >= 8 &&
+        bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    ) {
+        detectedType = "image/png";
+    } else if (
+        bytes.length >= 3 &&
+        bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+    ) {
+        detectedType = "image/jpeg";
+    } else if (
+        bytes.length >= 12 &&
+        bytes.toString("ascii", 0, 4) === "RIFF" &&
+        bytes.toString("ascii", 8, 12) === "WEBP"
+    ) {
+        detectedType = "image/webp";
+    }
+
+    if (!IMAGE_MIME_TYPES.has(declaredType) || declaredType !== detectedType) {
+        return { error: "Use a JPEG, PNG, or WebP image." };
+    }
+
+    return { mimeType: detectedType, imageData: bytes };
+}
+
 async function withTransaction(callback) {
     return db.transaction(callback);
 }
@@ -145,6 +195,14 @@ app.get("/api/health", async (req, res) => {
         message: "Quick Tasks backend is running!"
     });
 
+});
+
+app.get("/api/payments/config", (req, res) => {
+    res.json({
+        success: true,
+        squarespaceEnabled: Boolean(squarespacePaymentUrl),
+        squarespacePaymentUrl
+    });
 });
 
 
@@ -1434,6 +1492,7 @@ app.put(
                         email,
                         bio,
                         created_at,
+                        user_profile_images.updated_at AS avatar_updated_at,
                         (SELECT COUNT(*) FROM tasks
                          WHERE posted_by = users.id) AS posted_count,
                         (SELECT COUNT(*) FROM tasks
@@ -1444,6 +1503,9 @@ app.put(
                          WHERE rated_user_id = users.id) AS average_rating
 
                     FROM users
+
+                    LEFT JOIN user_profile_images
+                        ON user_profile_images.user_id = users.id
 
                     WHERE id = ?
                 `).get(
@@ -1509,6 +1571,7 @@ app.get(
                         email,
                         bio,
                         created_at,
+                        user_profile_images.updated_at AS avatar_updated_at,
                         (SELECT COUNT(*) FROM tasks
                          WHERE posted_by = users.id) AS posted_count,
                         (SELECT COUNT(*) FROM tasks
@@ -1519,6 +1582,9 @@ app.get(
                          WHERE rated_user_id = users.id) AS average_rating
 
                     FROM users
+
+                    LEFT JOIN user_profile_images
+                        ON user_profile_images.user_id = users.id
 
                     WHERE id = ?
                 `).get(
@@ -1564,6 +1630,82 @@ app.get(
 
 
 // ========================================
+// PROFILE PHOTO UPLOAD AND DELIVERY
+// ========================================
+
+app.put(
+    "/api/users/profile/avatar",
+    express.raw({ type: [...IMAGE_MIME_TYPES], limit: "256kb" }),
+    async (req, res) => {
+        if (!req.session.user) {
+            return res.status(401).json({ error: "You must be logged in to update your profile photo." });
+        }
+
+        const image = readValidatedImage(req, MAX_PROFILE_IMAGE_BYTES);
+        if (image.error) return res.status(400).json({ error: image.error });
+
+        try {
+            await db.prepare(`
+                INSERT INTO user_profile_images (user_id, mime_type, image_data)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    mime_type = excluded.mime_type,
+                    image_data = excluded.image_data,
+                    updated_at = CURRENT_TIMESTAMP
+            `).run(req.session.user.id, image.mimeType, image.imageData);
+
+            const result = await db.prepare(`
+                SELECT updated_at AS avatar_updated_at
+                FROM user_profile_images
+                WHERE user_id = ?
+            `).get(req.session.user.id);
+
+            res.json({ success: true, avatar_updated_at: result?.avatar_updated_at || null });
+        } catch (error) {
+            console.error("Profile photo upload error:", error.message);
+            res.status(500).json({ error: "Could not save your profile photo." });
+        }
+    }
+);
+
+app.delete("/api/users/profile/avatar", async (req, res) => {
+    if (!req.session.user) {
+        return res.status(401).json({ error: "You must be logged in to update your profile photo." });
+    }
+
+    try {
+        await db.prepare("DELETE FROM user_profile_images WHERE user_id = ?")
+            .run(req.session.user.id);
+        res.json({ success: true });
+    } catch (error) {
+        console.error("Profile photo removal error:", error.message);
+        res.status(500).json({ error: "Could not remove your profile photo." });
+    }
+});
+
+app.get("/api/users/:username/avatar", async (req, res) => {
+    try {
+        const image = await db.prepare(`
+            SELECT user_profile_images.mime_type, user_profile_images.image_data
+            FROM user_profile_images
+            JOIN users ON users.id = user_profile_images.user_id
+            WHERE lower(users.username) = lower(?)
+        `).get(req.params.username);
+
+        if (!image) return res.status(404).end();
+
+        res.set("Content-Type", image.mime_type);
+        res.set("X-Content-Type-Options", "nosniff");
+        res.set("Cache-Control", "no-store");
+        res.end(Buffer.from(image.image_data));
+    } catch (error) {
+        console.error("Profile photo read error:", error.message);
+        res.status(500).json({ error: "Could not load profile photo." });
+    }
+});
+
+
+// ========================================
 // GET PUBLIC USER PROFILE
 // ========================================
 
@@ -1580,6 +1722,7 @@ app.get(
                         username,
                         bio,
                         created_at,
+                        user_profile_images.updated_at AS avatar_updated_at,
                         (SELECT COUNT(*) FROM tasks
                          WHERE posted_by = users.id) AS posted_count,
                         (SELECT COUNT(*) FROM tasks
@@ -1590,6 +1733,9 @@ app.get(
                          WHERE rated_user_id = users.id) AS average_rating
 
                     FROM users
+
+                    LEFT JOIN user_profile_images
+                        ON user_profile_images.user_id = users.id
 
                     WHERE lower(username) = lower(?)
                 `).get(
@@ -1761,13 +1907,20 @@ app.post(
                             AS sender_username,
 
                         messages.message,
-                        messages.created_at
+                        messages.created_at,
+                        CASE
+                            WHEN message_images.message_id IS NULL THEN 0
+                            ELSE 1
+                        END AS has_image
 
                     FROM messages
 
                     JOIN users
                         ON messages.sender_id =
                            users.id
+
+                    LEFT JOIN message_images
+                        ON message_images.message_id = messages.id
 
                     WHERE messages.id = ?
                 `).get(
@@ -1820,6 +1973,148 @@ app.post(
 
 
 // ========================================
+// SEND A PHOTO MESSAGE
+// ========================================
+
+app.post(
+    "/api/messages/:taskId/image",
+    express.raw({ type: [...IMAGE_MIME_TYPES], limit: "700kb" }),
+    async (req, res) => {
+        if (!req.session.user) {
+            return res.status(401).json({ error: "You must be logged in." });
+        }
+
+        const taskId = Number(req.params.taskId);
+        if (!Number.isSafeInteger(taskId) || taskId < 1) {
+            return res.status(400).json({ error: "Invalid task ID." });
+        }
+
+        const image = readValidatedImage(req, MAX_MESSAGE_IMAGE_BYTES);
+        if (image.error) return res.status(400).json({ error: image.error });
+
+        const senderId = req.session.user.id;
+
+        try {
+            const task = await db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId);
+            if (!task) return res.status(404).json({ error: "Task not found." });
+            if (task.posted_by !== senderId && task.accepted_by !== senderId) {
+                return res.status(403).json({ error: "You are not part of this task." });
+            }
+            if (task.accepted_by === null) {
+                return res.status(400).json({ error: "This task has not been accepted yet." });
+            }
+
+            const messageId = await db.transaction(async () => {
+                const inserted = await db.prepare(`
+                    INSERT INTO messages (task_id, sender_id, message)
+                    VALUES (?, ?, 'Photo')
+                `).run(taskId, senderId);
+                const id = Number(inserted.lastInsertRowid);
+                await db.prepare(`
+                    INSERT INTO message_images (message_id, mime_type, image_data)
+                    VALUES (?, ?, ?)
+                `).run(id, image.mimeType, image.imageData);
+                return id;
+            });
+
+            const newMessage = await db.prepare(`
+                SELECT
+                    messages.id,
+                    messages.task_id,
+                    messages.sender_id,
+                    users.username AS sender_username,
+                    messages.message,
+                    messages.created_at,
+                    1 AS has_image
+                FROM messages
+                JOIN users ON users.id = messages.sender_id
+                WHERE messages.id = ?
+            `).get(messageId);
+
+            const recipientId = task.posted_by === senderId
+                ? task.accepted_by
+                : task.posted_by;
+            await createNotification(
+                recipientId,
+                taskId,
+                "message",
+                `${req.session.user.username} sent you a photo about "${task.name}".`
+            );
+
+            res.status(201).json({ success: true, message: newMessage });
+        } catch (error) {
+            console.error("Send photo message error:", error.message);
+            res.status(500).json({ error: "Could not send photo." });
+        }
+    }
+);
+
+
+// ========================================
+// GET USER CONVERSATIONS
+// ========================================
+
+app.get("/api/conversations", async (req, res) => {
+    if (!req.session.user) {
+        return res.status(401).json({ error: "You must be logged in." });
+    }
+
+    const userId = req.session.user.id;
+
+    try {
+        const conversations = await db.prepare(`
+            SELECT
+                tasks.id AS task_id,
+                tasks.name AS task_name,
+                tasks.status AS task_status,
+                CASE
+                    WHEN tasks.posted_by = ? THEN tasks.accepted_by
+                    ELSE tasks.posted_by
+                END AS other_user_id,
+                CASE
+                    WHEN tasks.posted_by = ? THEN task_worker.username
+                    ELSE task_owner.username
+                END AS other_username,
+                latest_message.id AS latest_message_id,
+                latest_message.sender_id AS latest_sender_id,
+                latest_sender.username AS latest_sender_username,
+                latest_message.message AS latest_message,
+                latest_message.created_at AS latest_message_at,
+                CASE WHEN latest_image.message_id IS NULL THEN 0 ELSE 1 END AS latest_has_image,
+                (
+                    SELECT COUNT(*)
+                    FROM messages AS thread_messages
+                    WHERE thread_messages.task_id = tasks.id
+                ) AS message_count
+            FROM tasks
+            JOIN users AS task_owner
+                ON task_owner.id = tasks.posted_by
+            JOIN users AS task_worker
+                ON task_worker.id = tasks.accepted_by
+            JOIN messages AS latest_message
+                ON latest_message.id = (
+                    SELECT MAX(thread_latest.id)
+                    FROM messages AS thread_latest
+                    WHERE thread_latest.task_id = tasks.id
+                )
+            JOIN users AS latest_sender
+                ON latest_sender.id = latest_message.sender_id
+            LEFT JOIN message_images AS latest_image
+                ON latest_image.message_id = latest_message.id
+            WHERE (tasks.posted_by = ? OR tasks.accepted_by = ?)
+              AND tasks.accepted_by IS NOT NULL
+            ORDER BY latest_message.id DESC
+        `).all(userId, userId, userId, userId);
+
+        res.json({ success: true, conversations });
+    } catch (error) {
+        console.error("Get conversations error:", error.message);
+        res.status(500).json({ error: "Could not load conversations." });
+    }
+});
+
+
+// ========================================
 // GET TASK MESSAGES
 // ========================================
 
@@ -1842,6 +2137,26 @@ app.get(
 
         const userId =
             req.session.user.id;
+        const rawAfterId = req.query.after;
+        let afterId = 0;
+
+        if (rawAfterId !== undefined) {
+            const parsedAfterId =
+                typeof rawAfterId === "string"
+                    ? Number(rawAfterId)
+                    : Number.NaN;
+
+            if (
+                !Number.isSafeInteger(parsedAfterId) ||
+                parsedAfterId < 0
+            ) {
+                return res.status(400).json({
+                    error: "Invalid message cursor."
+                });
+            }
+
+            afterId = parsedAfterId;
+        }
 
 
         if (
@@ -1905,7 +2220,11 @@ app.get(
                             AS sender_username,
 
                         messages.message,
-                        messages.created_at
+                        messages.created_at,
+                        CASE
+                            WHEN message_images.message_id IS NULL THEN 0
+                            ELSE 1
+                        END AS has_image
 
                     FROM messages
 
@@ -1913,12 +2232,17 @@ app.get(
                         ON messages.sender_id =
                            users.id
 
+                    LEFT JOIN message_images
+                        ON message_images.message_id = messages.id
+
                     WHERE messages.task_id = ?
+                      AND messages.id > ?
 
                     ORDER BY
-                        messages.created_at ASC
+                        messages.id ASC
                 `).all(
-                    taskId
+                    taskId,
+                    afterId
                 );
 
 
@@ -1947,6 +2271,48 @@ app.get(
 
     }
 );
+
+
+// ========================================
+// GET A PHOTO MESSAGE IMAGE
+// ========================================
+
+app.get("/api/messages/:taskId/:messageId/image", async (req, res) => {
+    if (!req.session.user) {
+        return res.status(401).json({ error: "You must be logged in." });
+    }
+
+    const taskId = Number(req.params.taskId);
+    const messageId = Number(req.params.messageId);
+    if (
+        !Number.isSafeInteger(taskId) || taskId < 1 ||
+        !Number.isSafeInteger(messageId) || messageId < 1
+    ) {
+        return res.status(400).json({ error: "Invalid image address." });
+    }
+
+    try {
+        const image = await db.prepare(`
+            SELECT message_images.mime_type, message_images.image_data
+            FROM message_images
+            JOIN messages ON messages.id = message_images.message_id
+            JOIN tasks ON tasks.id = messages.task_id
+            WHERE messages.id = ?
+              AND messages.task_id = ?
+              AND (tasks.posted_by = ? OR tasks.accepted_by = ?)
+        `).get(messageId, taskId, req.session.user.id, req.session.user.id);
+
+        if (!image) return res.status(404).end();
+
+        res.set("Content-Type", image.mime_type);
+        res.set("X-Content-Type-Options", "nosniff");
+        res.set("Cache-Control", "private, no-store");
+        res.end(Buffer.from(image.image_data));
+    } catch (error) {
+        console.error("Photo message read error:", error.message);
+        res.status(500).json({ error: "Could not load photo." });
+    }
+});
 
 
 // ========================================

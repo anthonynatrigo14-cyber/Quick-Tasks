@@ -48,6 +48,16 @@ class BrowserSession {
         return { response, data };
     }
 
+    async requestBinary(route, { method, body, mimeType }) {
+        const headers = new Headers({ "content-type": mimeType });
+        if (this.cookie) headers.set("cookie", this.cookie);
+        const response = await fetch(`${origin}${route}`, { method, body, headers });
+        const setCookie = response.headers.getSetCookie?.()[0];
+        if (setCookie) this.cookie = setCookie.split(";", 1)[0];
+        const data = await response.json().catch(() => ({}));
+        return { response, data };
+    }
+
     async register(username) {
         return this.request("/api/auth/register", {
             method: "POST",
@@ -77,6 +87,10 @@ test("main account and marketplace flows work with isolated SQLite data", async 
     const poster = new BrowserSession();
     const workerOne = new BrowserSession();
     const workerTwo = new BrowserSession();
+    const guest = new BrowserSession();
+
+    const unauthenticatedInbox = await guest.request("/api/conversations");
+    assert.equal(unauthenticatedInbox.response.status, 401);
 
     const posterResult = await poster.register("TaskPoster");
     const workerOneResult = await workerOne.register("WorkerOne");
@@ -84,6 +98,44 @@ test("main account and marketplace flows work with isolated SQLite data", async 
     assert.equal(posterResult.response.status, 201);
     assert.equal(workerOneResult.response.status, 201);
     assert.equal(workerTwoResult.response.status, 201);
+
+    const imageBytes = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64"
+    );
+    const unauthenticatedAvatarUpload = await guest.requestBinary(
+        "/api/users/profile/avatar",
+        { method: "PUT", body: imageBytes, mimeType: "image/png" }
+    );
+    assert.equal(unauthenticatedAvatarUpload.response.status, 401);
+    const mismatchedAvatarType = await poster.requestBinary(
+        "/api/users/profile/avatar",
+        { method: "PUT", body: imageBytes, mimeType: "image/jpeg" }
+    );
+    assert.equal(mismatchedAvatarType.response.status, 400);
+
+    const profilePhotoUpload = await poster.requestBinary(
+        "/api/users/profile/avatar",
+        { method: "PUT", body: imageBytes, mimeType: "image/png" }
+    );
+    assert.equal(profilePhotoUpload.response.status, 200);
+    const profileWithPhoto = await poster.request("/api/users/profile");
+    assert.ok(profileWithPhoto.data.user.avatar_updated_at);
+    const publicAvatar = await fetch(
+        `${origin}/api/users/${posterResult.data.user.username}/avatar`,
+        { headers: { cookie: workerOne.cookie } }
+    );
+    assert.equal(publicAvatar.status, 200);
+    assert.equal(publicAvatar.headers.get("content-type"), "image/png");
+    assert.deepEqual(Buffer.from(await publicAvatar.arrayBuffer()), imageBytes);
+    const removedAvatar = await poster.request("/api/users/profile/avatar", {
+        method: "DELETE"
+    });
+    assert.equal(removedAvatar.response.status, 200);
+    const missingAvatar = await fetch(
+        `${origin}/api/users/${posterResult.data.user.username}/avatar`
+    );
+    assert.equal(missingAvatar.status, 404);
 
     const profile = await poster.request("/api/auth/me");
     assert.equal(profile.data.user.username, "TaskPoster");
@@ -101,6 +153,7 @@ test("main account and marketplace flows work with isolated SQLite data", async 
     assert.equal(created.response.status, 201);
     let task = created.data.task;
     assert.equal(task.pay, 25.29);
+    assert.match(task.created_at, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
 
     const taskPage = await poster.request("/api/tasks?page=1&limit=1");
     assert.equal(taskPage.response.status, 200);
@@ -142,6 +195,7 @@ test("main account and marketplace flows work with isolated SQLite data", async 
     assert.equal(claims.filter(item => [400, 409].includes(item.response.status)).length, 1);
     const worker = claims[0].response.status === 200 ? workerOne : workerTwo;
     const workerResult = claims[0].response.status === 200 ? workerOneResult : workerTwoResult;
+    const otherWorker = worker === workerOne ? workerTwo : workerOne;
 
     const notices = await poster.request("/api/notifications");
     assert.equal(notices.data.notifications.length, 1);
@@ -164,6 +218,53 @@ test("main account and marketplace flows work with isolated SQLite data", async 
     const messages = await poster.request(`/api/messages/${task.id}`);
     assert.equal(messages.data.messages.length, 1);
     assert.equal(messages.data.messages[0].message, "I have arrived.");
+
+    const posterInbox = await poster.request("/api/conversations");
+    assert.equal(posterInbox.response.status, 200);
+    assert.equal(posterInbox.data.conversations.length, 1);
+    assert.equal(posterInbox.data.conversations[0].other_username, workerResult.data.user.username);
+    assert.equal(posterInbox.data.conversations[0].latest_message, "I have arrived.");
+
+    const workerInbox = await worker.request("/api/conversations");
+    assert.equal(workerInbox.data.conversations.length, 1);
+    assert.equal(workerInbox.data.conversations[0].other_username, posterResult.data.user.username);
+    assert.equal(workerInbox.data.conversations[0].latest_sender_id, workerResult.data.user.id);
+
+    const nonParticipantInbox = await otherWorker.request("/api/conversations");
+    assert.deepEqual(nonParticipantInbox.data.conversations, []);
+
+    const noNewMessages = await poster.request(
+        `/api/messages/${task.id}?after=${messages.data.messages[0].id}`
+    );
+    assert.deepEqual(noNewMessages.data.messages, []);
+    const invalidMessageCursor = await poster.request(
+        `/api/messages/${task.id}?after=not-a-number`
+    );
+    assert.equal(invalidMessageCursor.response.status, 400);
+
+    const outsiderPhotoMessage = await otherWorker.requestBinary(
+        `/api/messages/${task.id}/image`,
+        { method: "POST", body: imageBytes, mimeType: "image/png" }
+    );
+    assert.equal(outsiderPhotoMessage.response.status, 403);
+
+    const photoMessage = await worker.requestBinary(
+        `/api/messages/${task.id}/image`,
+        { method: "POST", body: imageBytes, mimeType: "image/png" }
+    );
+    assert.equal(photoMessage.response.status, 201);
+    assert.equal(photoMessage.data.message.has_image, 1);
+    const messagesIncludingPhoto = await poster.request(`/api/messages/${task.id}`);
+    assert.equal(messagesIncludingPhoto.data.messages.length, 2);
+    assert.equal(messagesIncludingPhoto.data.messages[1].has_image, 1);
+    const receivedPhoto = await fetch(
+        `${origin}/api/messages/${task.id}/${photoMessage.data.message.id}/image`,
+        { headers: { cookie: poster.cookie } }
+    );
+    assert.equal(receivedPhoto.status, 200);
+    assert.deepEqual(Buffer.from(await receivedPhoto.arrayBuffer()), imageBytes);
+    const outsiderCannotReadPhoto = await otherWorker.request(`/api/messages/${task.id}/${photoMessage.data.message.id}/image`);
+    assert.equal(outsiderCannotReadPhoto.response.status, 404);
 
     const completed = await worker.request(`/api/tasks/${task.id}/complete`, {
         method: "PUT"

@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f3efe5">
+    <meta name="theme-color" content="#f5f8f6">
     <meta name="description" content="Get small things done by people nearby.">
     <title>Welcome to Quick Tasks</title>
     <link rel="stylesheet" href="/style.css">
@@ -29,42 +29,111 @@
 
         <!-- CREATE ACCOUNT -->
 
-        <div class="authSection">
+        <section class="signupWizard" aria-label="Create a Quick Tasks account">
+            <div class="signupProgress" id="signupProgress">
+                <div class="signupProgressLabels">
+                    <span id="signupStepLabel">Step 1 of 3</span>
+                    <span id="signupStepDescription">Account details</span>
+                </div>
+                <div class="signupProgressTrack" aria-hidden="true">
+                    <span id="signupProgressFill"></span>
+                </div>
+            </div>
 
-            <h2>Create Account</h2>
+            <form id="accountCreationForm" class="authSection signupStep" novalidate>
+                <div class="signupIntro">
+                    <p class="eyebrow">LET'S GET STARTED</p>
+                    <h2>Create your account</h2>
+                    <p>First, choose how neighbors will find you and sign in.</p>
+                </div>
 
-            <label class="srOnly" for="username">Username</label>
-            <input
-                id="username"
-                type="text"
-                placeholder="Username"
-                autocomplete="username"
-                maxlength="20"
-            >
+                <label for="username">Username</label>
+                <input
+                    id="username"
+                    type="text"
+                    placeholder="For example, Alex"
+                    autocomplete="username"
+                    minlength="2"
+                    maxlength="20"
+                    required
+                >
 
-            <label class="srOnly" for="email">Email</label>
-            <input
-                id="email"
-                type="email"
-                placeholder="Email"
-                autocomplete="email"
-            >
+                <label for="email">Email address</label>
+                <input
+                    id="email"
+                    type="email"
+                    placeholder="you@example.com"
+                    autocomplete="email"
+                    maxlength="254"
+                    required
+                >
 
-            <label class="srOnly" for="password">Password</label>
-            <input
-                id="password"
-                type="password"
-                placeholder="Password"
-                autocomplete="new-password"
-            >
+                <label for="password">Password</label>
+                <input
+                    id="password"
+                    type="password"
+                    placeholder="At least 8 characters"
+                    autocomplete="new-password"
+                    minlength="8"
+                    maxlength="128"
+                    required
+                >
 
-            <button id="createaccount" type="button">
-                Create Account
-            </button>
+                <label for="confirmPassword">Confirm password</label>
+                <input
+                    id="confirmPassword"
+                    type="password"
+                    placeholder="Type your password again"
+                    autocomplete="new-password"
+                    minlength="8"
+                    maxlength="128"
+                    required
+                >
 
-            <p id="message" aria-live="polite"></p>
+                <p id="message" class="signupStatus" role="status" aria-live="polite"></p>
+                <button id="createaccount" type="submit">Continue</button>
+            </form>
 
-        </div>
+            <form id="profileCreationForm" class="authSection signupStep hidden" novalidate>
+                <button id="backToAccount" class="signupBackButton" type="button">Back to account details</button>
+
+                <div class="signupIntro">
+                    <p class="eyebrow">STEP 2 - OPTIONAL</p>
+                    <h2>Make your profile yours</h2>
+                    <p>A little introduction helps neighbors know who they're working with.</p>
+                </div>
+
+                <div class="signupPhotoEditor">
+                    <div id="signupPhotoPreview" class="signupPhotoPreview" aria-hidden="true">?</div>
+                    <div class="signupPhotoCopy">
+                        <label for="signupProfilePicture">Profile photo <span>Optional</span></label>
+                        <input id="signupProfilePicture" class="srOnly" type="file" accept="image/jpeg,image/png,image/webp">
+                        <button id="chooseSignupPhoto" class="secondaryButton signupPhotoButton" type="button">Choose a photo</button>
+                        <button id="clearSignupPhoto" class="signupSkipButton hidden" type="button">Remove selected photo</button>
+                    </div>
+                </div>
+
+                <label for="signupBio">Short bio <span>Optional</span></label>
+                <textarea
+                    id="signupBio"
+                    maxlength="500"
+                    placeholder="Tell neighbors a little about yourself..."
+                ></textarea>
+                <p class="signupPrivacyNote">Your photo and bio appear on your public profile. You can skip either one or change them later.</p>
+
+                <p id="signupProfileMessage" class="signupStatus" role="status" aria-live="polite"></p>
+                <button id="finishCreateAccount" type="submit">Finish creating account</button>
+                <button id="skipProfileSetup" class="signupSkipButton" type="button">Skip profile setup</button>
+            </form>
+
+            <section id="signupStepComplete" class="authSection signupStep signupComplete hidden" aria-live="polite">
+                <div class="signupCompleteMark" aria-hidden="true">OK</div>
+                <p class="eyebrow">WELCOME TO QUICK TASKS</p>
+                <h2>Your account is ready</h2>
+                <p id="signupCompletionMessage">You're signed in and ready to meet your neighbors.</p>
+                <button id="goToQuickTasks" type="button">Start using Quick Tasks</button>
+            </section>
+        </section>
 
 
         <div class="divider">
