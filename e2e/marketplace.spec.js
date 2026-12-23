@@ -32,8 +32,9 @@ test("neighbors can post, accept, message, complete, and rate a task on mobile",
     test.setTimeout(45_000);
     const stamp = Date.now().toString(36);
     const taskName = `Porch plant help ${stamp}`;
-    const ownerContext = await browser.newContext();
-    const workerContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const locationContext = { geolocation: { latitude: 40.7128, longitude: -74.006 }, permissions: ["geolocation"] };
+    const ownerContext = await browser.newContext(locationContext);
+    const workerContext = await browser.newContext({ viewport: { width: 390, height: 844 }, ...locationContext });
     const owner = await ownerContext.newPage();
     const worker = await workerContext.newPage();
     const testPhoto = Buffer.from(
@@ -44,6 +45,7 @@ test("neighbors can post, accept, message, complete, and rate a task on mobile",
     try {
         await owner.goto(`${origin}/login.html`);
         await owner.getByLabel("Username").fill(`Owner${stamp}`);
+        await owner.getByLabel("Full name").fill("Owner Example");
         await owner.getByLabel("Email address").fill(`owner-${stamp}@example.test`);
         await owner.getByLabel("Password", { exact: true }).first().fill("neighbor-helper-password");
         await owner.getByLabel("Confirm password").fill("neighbor-helper-password");
@@ -56,6 +58,8 @@ test("neighbors can post, accept, message, complete, and rate a task on mobile",
             buffer: testPhoto
         });
         await expect(owner.locator("#signupPhotoPreview img")).toBeVisible();
+        await owner.getByRole("button", { name: "Share my precise location" }).click();
+        await owner.getByRole("button", { name: "Use my location" }).click();
         await owner.getByRole("button", { name: "Finish creating account" }).click();
         await expect(owner.getByRole("heading", { name: "Your account is ready" })).toBeVisible();
         await owner.getByRole("button", { name: "Start using Quick Tasks" }).click();
@@ -96,12 +100,15 @@ test("neighbors can post, accept, message, complete, and rate a task on mobile",
 
         await worker.goto(`${origin}/login.html`);
         await worker.getByLabel("Username").fill(`Worker${stamp}`);
+        await worker.getByLabel("Full name").fill("Worker Example");
         await worker.getByLabel("Email address").fill(`worker-${stamp}@example.test`);
         await worker.getByLabel("Password", { exact: true }).first().fill("neighbor-helper-password");
         await worker.getByLabel("Confirm password").fill("neighbor-helper-password");
         await worker.getByRole("button", { name: "Continue" }).click();
         await expect(worker.locator("#profileCreationForm")).toBeVisible();
-        await worker.getByRole("button", { name: "Skip profile setup" }).click();
+        await worker.getByRole("button", { name: "Share my precise location" }).click();
+        await worker.getByRole("button", { name: "Use my location" }).click();
+        await worker.getByRole("button", { name: "Skip photo and bio" }).click();
         await expect(worker.getByRole("heading", { name: "Your account is ready" })).toBeVisible();
         await worker.getByRole("button", { name: "Start using Quick Tasks" }).click();
         await expect(worker).toHaveURL(/index\.html$/);

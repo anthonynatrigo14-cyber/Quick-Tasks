@@ -112,6 +112,15 @@
     </section>
 
 
+    <section id="locationPrompt" class="locationPrompt hidden" aria-live="polite">
+        <div>
+            <strong>See tasks near you</strong>
+            <p>Share your precise location to sort tasks by distance. Your coordinates stay private.</p>
+        </div>
+        <button id="shareCurrentLocation" class="secondaryButton" type="button">Share my precise location</button>
+    </section>
+
+
     <!-- POST TASK -->
 
     <section class="postTaskBox">
@@ -158,6 +167,10 @@
                 maxlength="100"
             >
 
+        </div>
+        <div class="taskLocationPin">
+            <button id="pinTaskLocation" class="secondaryButton" type="button">Pin task at my current location</button>
+            <span id="taskLocationStatus">Tasks use your saved location unless you pin a different spot.</span>
         </div>
 
 
@@ -273,8 +286,11 @@
 
         <select
             id="sortTasks"
-            onchange="displayTasks()"
         >
+
+            <option value="nearby">
+                Closest to me
+            </option>
 
             <option value="newest">
                 Newest
@@ -358,6 +374,20 @@
         <button id="loadMoreTasks" class="loadMoreButton hidden" type="button">Show more tasks</button>
 
     </section>
+
+
+    <dialog id="locationConsentDialog" class="locationConsentDialog" aria-labelledby="locationDialogTitle">
+        <div class="locationDialogContent">
+            <p class="eyebrow">NEARBY TASKS</p>
+            <h2 id="locationDialogTitle">Use your precise location?</h2>
+            <p>QuickTasks will use your location to rank nearby tasks and place tasks you post. Your exact coordinates stay private and aren’t shown on your profile or task listings.</p>
+            <p id="locationDialogStatus" class="locationStatus" role="status" aria-live="polite"></p>
+            <div class="locationDialogActions">
+                <button id="cancelLocationConsent" class="secondaryButton" type="button">Not now</button>
+                <button id="confirmLocationConsent" type="button">Use my location</button>
+            </div>
+        </div>
+    </dialog>
 
 
     <!-- PROFILE -->
@@ -569,6 +599,12 @@
 
             <section id="myProfileControls" class="myProfileControls hidden" aria-label="Edit your profile">
                 <h3>Make it yours</h3>
+                <div class="payoutSetup">
+                    <button id="stripePayoutButton" class="secondaryButton" type="button">Open Stripe payout setup</button>
+                    <p id="stripePayoutStatus" class="profileEditorStatus" aria-live="polite"></p>
+                    <div id="stripeNotificationBanner"></div>
+                    <div id="stripeConnectElement"></div>
+                </div>
                 <div class="profilePhotoActions">
                     <input id="profilePictureInput" class="srOnly" type="file" accept="image/jpeg,image/png,image/webp">
                     <button id="profilePictureButton" class="secondaryButton" type="button">Change profile photo</button>
@@ -582,6 +618,46 @@
 
         </div>
 
+    </div>
+
+
+    <div id="paymentModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="paymentModalTitle">
+        <div class="modalContent paymentModalContent">
+            <button class="modalClose" type="button" onclick="closePaymentModal()" aria-label="Close payment dialog">
+                <span aria-hidden="true">&times;</span>
+            </button>
+            <h2 id="paymentModalTitle">Pay securely</h2>
+            <p id="paymentTaskName" class="paymentTaskName"></p>
+            <form id="paymentAddressForm" class="paymentAddressForm">
+                <p class="paymentHoldNotice">Your payment is charged before work begins. Quick Tasks sends the worker's payment after you approve the completed task.</p>
+                <p>Enter the task location so Stripe can calculate any applicable sales tax.</p>
+                <label for="paymentAddressLine1">Street address</label>
+                <input id="paymentAddressLine1" name="line1" autocomplete="street-address" required maxlength="120">
+                <label for="paymentAddressLine2">Apartment or unit (optional)</label>
+                <input id="paymentAddressLine2" name="line2" autocomplete="address-line2" maxlength="80">
+                <div class="paymentAddressRow">
+                    <div>
+                        <label for="paymentAddressCity">City</label>
+                        <input id="paymentAddressCity" name="city" autocomplete="address-level2" required maxlength="80">
+                    </div>
+                    <div>
+                        <label for="paymentAddressState">State</label>
+                        <input id="paymentAddressState" name="state" autocomplete="address-level1" required maxlength="2" pattern="[A-Za-z]{2}" placeholder="CA">
+                    </div>
+                    <div>
+                        <label for="paymentAddressPostal">ZIP code</label>
+                        <input id="paymentAddressPostal" name="postalCode" autocomplete="postal-code" required maxlength="12">
+                    </div>
+                </div>
+                <button id="paymentAddressContinue" type="submit">Continue to payment</button>
+            </form>
+            <section id="paymentConfirmationSection" class="hidden" aria-label="Payment details">
+                <div id="paymentAmountSummary" class="paymentAmountSummary"></div>
+                <div id="paymentElement"></div>
+                <button id="confirmTaskPayment" type="button">Pay securely with Stripe</button>
+            </section>
+            <p id="paymentModalStatus" class="profileEditorStatus" aria-live="polite"></p>
+        </div>
     </div>
 
 
@@ -620,6 +696,7 @@
     </div>
 
 
+    <script src="/stripe-loader.bundle.js" defer></script>
     <script src="/app.js" defer></script>
 
 </body>

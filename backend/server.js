@@ -5,9 +5,11 @@ const bcrypt = require("bcryptjs");
 const helmet = require("helmet");
 const { rateLimit } = require("express-rate-limit");
 const path = require("path");
+const crypto = require("node:crypto");
 const db = require("./database");
 const DatabaseRateLimitStore = require("./database-rate-limit-store");
 const SQLiteSessionStore = require("./sqlite-session-store");
+const Stripe = require("stripe");
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -16,14 +18,23 @@ const sessionSecret = process.env.SESSION_SECRET;
 const IMAGE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const MAX_PROFILE_IMAGE_BYTES = 256 * 1024;
 const MAX_MESSAGE_IMAGE_BYTES = 700 * 1024;
-const squarespacePaymentUrl = (() => {
-    const configuredUrl = String(process.env.SQUARESPACE_PAYMENT_URL || "").trim();
-    if (!configuredUrl) return null;
+const STRIPE_API_VERSION = "2026-12-16.endive";
+const stripeSecretKey = String(process.env.STRIPE_SECRET_KEY || "").trim();
+if (stripeSecretKey && !/^(sk|rk)_test_/.test(stripeSecretKey)) {
+    throw new Error("QuickTasks is configured for Stripe sandbox keys only; live keys are disabled.");
+}
+const stripe = stripeSecretKey
+    ? new Stripe(stripeSecretKey, { apiVersion: STRIPE_API_VERSION })
+    : null;
+const stripePublishableKey = String(process.env.STRIPE_PUBLISHABLE_KEY || "").trim();
+const connectCountry = String(process.env.STRIPE_CONNECT_ACCOUNT_COUNTRY || "").trim().toUpperCase();
+const applicationFeeBps = 1000;
+const stripeTaskTaxCodes = (() => {
     try {
-        const url = new URL(configuredUrl);
-        return url.protocol === "https:" ? url.toString() : null;
+        const value = JSON.parse(process.env.STRIPE_TASK_TAX_CODES_JSON || "{}");
+        return value && typeof value === "object" && !Array.isArray(value) ? value : {};
     } catch {
-        return null;
+        return {};
     }
 })();
 const authRateLimit = rateLimit({
@@ -47,7 +58,124 @@ if (isProduction && sessionSecret.length < 32) {
     throw new Error("SESSION_SECRET must be at least 32 characters in production.");
 }
 
-app.use(helmet({ contentSecurityPolicy: false }));
+app.use(helmet({
+    contentSecurityPolicy: {
+        directives: {
+            defaultSrc: ["'self'"],
+            baseUri: ["'self'"],
+            objectSrc: ["'none'"],
+            frameAncestors: ["'self'"],
+            formAction: ["'self'", "https://*.stripe.com"],
+            scriptSrc: ["'self'", "https://js.stripe.com", "https://connect-js.stripe.com"],
+            styleSrc: ["'self'", "'unsafe-inline'"],
+            imgSrc: ["'self'", "data:", "blob:", "https://*.stripe.com"],
+            connectSrc: ["'self'", "https://api.stripe.com", "https://connect-js.stripe.com", "https://r.stripe.com", "https://errors.stripe.com", "https://*.stripe.com"],
+            frameSrc: ["'self'", "https://js.stripe.com", "https://hooks.stripe.com", "https://connect-js.stripe.com", "https://*.stripe.com"]
+        }
+    }
+}));
+const stripeWebhookEndpoints = {
+    "/api/payments/webhook": { secretName: "STRIPE_WEBHOOK_SECRET", format: "snapshot" },
+    "/api/payments/accounts-webhook": { secretName: "STRIPE_ACCOUNTS_WEBHOOK_SECRET", format: "thin" },
+    "/api/payments/connect-webhook": { secretName: "STRIPE_CONNECT_WEBHOOK_SECRET", format: "snapshot" }
+};
+
+app.post(Object.keys(stripeWebhookEndpoints), express.raw({ type: "application/json" }), async (req, res) => {
+    const endpoint = stripeWebhookEndpoints[req.path];
+    const signingSecret = process.env[endpoint.secretName];
+    if (!stripe || !signingSecret) {
+        return res.status(503).send("Stripe webhook is not configured.");
+    }
+    let event;
+    try {
+        const rawPayload = req.body;
+        const preview = JSON.parse(rawPayload.toString("utf8"));
+        const isThinEvent = preview.object === "v2.core.event";
+        if ((endpoint.format === "thin") !== isThinEvent) {
+            throw new Error(`This endpoint accepts Stripe ${endpoint.format} events only.`);
+        }
+        event = isThinEvent
+            ? stripe.parseEventNotification(rawPayload, req.get("stripe-signature"), signingSecret)
+            : stripe.webhooks.constructEvent(rawPayload, req.get("stripe-signature"), signingSecret);
+        await db.ready;
+    } catch (error) {
+        return res.status(400).send(`Webhook Error: ${error.message}`);
+    }
+    try {
+        if (event.type.startsWith("v2.core.account")) {
+            const account = await event.fetchRelatedObject();
+            await processWebhookOnce(event.id, event.type, async () => saveConnectedAccount(account));
+        } else if (event.type === "payment_intent.succeeded" || event.type === "payment_intent.payment_failed") {
+            const intent = event.data.object;
+            await processWebhookOnce(event.id, event.type, async () => {
+                await db.prepare(`UPDATE task_payments SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE stripe_payment_intent_id = ?`)
+                    .run(event.type === "payment_intent.succeeded" ? "paid" : "failed", intent.id);
+            });
+        } else if (event.type === "charge.refunded") {
+            const charge = event.data.object;
+            await processWebhookOnce(event.id, event.type, async () => {
+                await db.prepare(`UPDATE task_payments SET status = ?, transfer_status = CASE WHEN ? = 'refunded' THEN 'refunded' ELSE transfer_status END, refund_amount_cents = ?, updated_at = CURRENT_TIMESTAMP WHERE stripe_payment_intent_id = ?`)
+                    .run(charge.refunded ? "refunded" : "pending", charge.refunded ? "refunded" : "pending", Number(charge.amount_refunded || 0),
+                        typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id);
+            });
+        } else if (event.type === "charge.dispute.created") {
+            const dispute = event.data.object;
+            const charge = typeof dispute.charge === "string"
+                ? await stripe.charges.retrieve(dispute.charge)
+                : dispute.charge;
+            const intentId = typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id;
+            const payment = await db.prepare(`SELECT stripe_transfer_id, amount_cents, application_fee_cents FROM task_payments WHERE stripe_payment_intent_id = ?`).get(intentId);
+            const transferId = payment?.stripe_transfer_id || (typeof charge.transfer === "string" ? charge.transfer : charge.transfer?.id);
+            if (transferId) {
+                await stripe.transfers.createReversal(transferId, {
+                    amount: Math.max(0, Number(payment?.amount_cents || 0) - Number(payment?.application_fee_cents || 0)),
+                    metadata: { task_id: String(dispute.metadata?.task_id || ""), dispute_id: dispute.id }
+                }, { idempotencyKey: `quicktasks-dispute-reversal-${dispute.id}` });
+            }
+            await processWebhookOnce(event.id, event.type, async () => {
+                await db.prepare(`UPDATE task_payments SET status = 'disputed', dispute_id = ?, stripe_transfer_id = COALESCE(?, stripe_transfer_id), updated_at = CURRENT_TIMESTAMP WHERE stripe_payment_intent_id = ?`)
+                    .run(dispute.id, transferId || null, intentId);
+            });
+        } else if (event.type === "charge.dispute.closed") {
+            const dispute = event.data.object;
+            await processWebhookOnce(event.id, event.type, async () => {
+                if (dispute.status === "won") {
+                    const charge = typeof dispute.charge === "string" ? await stripe.charges.retrieve(dispute.charge) : dispute.charge;
+                    const intentId = typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id;
+                    const payment = await db.prepare(`SELECT task_id, connected_account_id, stripe_transfer_id, amount_cents, application_fee_cents FROM task_payments WHERE stripe_payment_intent_id = ?`).get(intentId);
+                    const restoredAmount = Number(payment?.amount_cents || 0) - Number(payment?.application_fee_cents || 0);
+                    if (payment?.stripe_transfer_id && payment?.connected_account_id && restoredAmount > 0) {
+                        const restoredTransfer = await stripe.transfers.create({
+                            amount: restoredAmount, currency: "usd", destination: payment.connected_account_id,
+                            source_transaction: charge.id, transfer_group: `task_${payment.task_id}`,
+                            metadata: { dispute_id: dispute.id, payment_intent_id: intentId }
+                        }, { idempotencyKey: `quicktasks-dispute-won-${dispute.id}` });
+                        await db.prepare(`UPDATE task_payments SET status = 'paid', stripe_transfer_id = ?, transfer_status = 'released', updated_at = CURRENT_TIMESTAMP WHERE stripe_payment_intent_id = ?`)
+                            .run(restoredTransfer.id, intentId);
+                    } else if (payment) {
+                        await db.prepare(`UPDATE task_payments SET status = 'paid', transfer_status = 'held', updated_at = CURRENT_TIMESTAMP WHERE stripe_payment_intent_id = ?`).run(intentId);
+                    }
+                }
+            });
+        } else if (event.type === "payout.failed") {
+            const payout = event.data.object;
+            const accountId = event.account || (typeof payout.account === "string" ? payout.account : null);
+            const linkedAccount = accountId
+                ? await db.prepare(`SELECT user_id FROM stripe_connected_accounts WHERE stripe_account_id = ?`).get(accountId)
+                : null;
+            await processWebhookOnce(event.id, event.type, async () => {
+                if (linkedAccount) await db.prepare(`INSERT INTO notifications (user_id, task_id, type, message) VALUES (?, NULL, 'payout_failed', ?)`)
+                    .run(linkedAccount.user_id, "Stripe reported a payout problem. Open your Stripe payout setup to review it.");
+            });
+        } else {
+            await processWebhookOnce(event.id, event.type, async () => {});
+        }
+        res.json({ received: true });
+    } catch (error) {
+        console.error("Stripe webhook processing error:", error.message);
+        res.status(500).json({ error: "Webhook processing failed." });
+    }
+});
 app.use(express.json({ limit: "16kb" }));
 
 // Vercel serves the public directory as static files. This middleware also
@@ -101,6 +229,8 @@ async function getTaskById(taskId) {
             tasks.accepted_by,
             tasks.status,
             tasks.created_at,
+            (SELECT status FROM task_payments WHERE task_id = tasks.id) AS payment_status,
+            EXISTS (SELECT 1 FROM stripe_connected_accounts AS payout_account WHERE payout_account.user_id = tasks.accepted_by AND payout_account.recipient_transfer_status = 'active') AS worker_payouts_ready,
 
             poster.username AS posted_by_username,
 
@@ -200,9 +330,310 @@ app.get("/api/health", async (req, res) => {
 app.get("/api/payments/config", (req, res) => {
     res.json({
         success: true,
-        squarespaceEnabled: Boolean(squarespacePaymentUrl),
-        squarespacePaymentUrl
+        stripeEnabled: Boolean(stripe && stripePublishableKey.startsWith("pk_test_") && connectCountry === "US"),
+        stripePublishableKey: stripePublishableKey.startsWith("pk_test_") ? stripePublishableKey : null,
+        connectCountry,
+        applicationFeeBps,
+        taxConfigured: Object.keys(stripeTaskTaxCodes).length > 0
     });
+});
+
+function appBaseUrl(req) {
+    const configured = String(process.env.APP_BASE_URL || "").trim();
+    if (configured) {
+        const url = new URL(configured);
+        if (isProduction && url.protocol !== "https:") throw new Error("APP_BASE_URL must use HTTPS in production.");
+        return url.origin;
+    }
+    if (isProduction) throw new Error("APP_BASE_URL must be set in production.");
+    return `${req.protocol}://${req.get("host")}`;
+}
+
+function recipientTransferStatus(account) {
+    return account.configuration?.recipient?.capabilities?.stripe_balance?.stripe_transfers?.status || "inactive";
+}
+
+async function saveConnectedAccount(account) {
+    const status = recipientTransferStatus(account);
+    await db.prepare(`UPDATE stripe_connected_accounts
+        SET recipient_transfer_status = ?, requirements_json = ?, account_version = 'v2', updated_at = CURRENT_TIMESTAMP
+        WHERE stripe_account_id = ?`).run(status, JSON.stringify(account.requirements || {}), account.id);
+}
+
+async function processWebhookOnce(eventId, eventType, callback) {
+    return withTransaction(async () => {
+        const inserted = await db.prepare(`INSERT INTO stripe_webhook_events (event_id, event_type) VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING`)
+            .run(eventId, eventType);
+        if (!Number(inserted.changes)) return false;
+        await callback();
+        return true;
+    });
+}
+
+async function fetchV2Account(accountId) {
+    return stripe.rawRequest("GET", `/v2/core/accounts/${encodeURIComponent(accountId)}`, {
+        include: ["configuration.recipient", "identity", "requirements"]
+    });
+}
+
+async function ensureConnectedAccount(user, req) {
+    let row = await db.prepare(`SELECT stripe_account_id FROM stripe_connected_accounts WHERE user_id = ?`).get(user.id);
+    let account;
+    if (row) {
+        account = await fetchV2Account(row.stripe_account_id);
+    } else {
+        const origin = appBaseUrl(req);
+        account = await stripe.rawRequest("POST", "/v2/core/accounts", {
+            contact_email: user.email,
+            display_name: user.username,
+            identity: {
+                country: connectCountry.toLowerCase(),
+                business_details: { url: origin }
+            },
+            dashboard: "express",
+            defaults: {
+                responsibilities: { fees_collector: "application", losses_collector: "application" }
+            },
+            configuration: {
+                recipient: {
+                    capabilities: { stripe_balance: { stripe_transfers: { requested: true } } }
+                }
+            },
+            include: ["configuration.recipient", "identity", "requirements"]
+        }, { idempotencyKey: `quicktasks-account-v2-${user.id}` });
+        await db.prepare(`INSERT INTO stripe_connected_accounts (user_id, stripe_account_id, recipient_transfer_status, requirements_json, account_version)
+            VALUES (?, ?, ?, ?, 'v2')`).run(user.id, account.id, recipientTransferStatus(account), JSON.stringify(account.requirements || {}));
+    }
+    await saveConnectedAccount(account);
+    return account;
+}
+
+app.get("/api/payments/status", async (req, res) => {
+    if (!req.session.user) return res.status(401).json({ error: "You must be logged in." });
+    const account = await db.prepare(`SELECT recipient_transfer_status, requirements_json FROM stripe_connected_accounts WHERE user_id = ?`).get(req.session.user.id);
+    res.json({ success: true, stripeEnabled: Boolean(stripe && stripePublishableKey.startsWith("pk_test_") && connectCountry === "US"),
+        connected: Boolean(account), recipientTransferStatus: account?.recipient_transfer_status || "inactive",
+        canReceivePayments: account?.recipient_transfer_status === "active" });
+});
+
+app.post("/api/payments/connect/session", async (req, res) => {
+    if (!req.session.user) return res.status(401).json({ error: "You must be logged in." });
+    if (!stripe || !stripePublishableKey.startsWith("pk_test_") || connectCountry !== "US") {
+        return res.status(503).json({ error: "Stripe sandbox Connect is not configured yet." });
+    }
+    try {
+        const account = await ensureConnectedAccount(req.session.user, req);
+        const session = await stripe.accountSessions.create({
+            account: account.id,
+            components: {
+                account_onboarding: { enabled: true },
+                notification_banner: { enabled: true }
+            }
+        }, { idempotencyKey: `quicktasks-account-session-${account.id}-${crypto.randomUUID()}` });
+        res.json({ clientSecret: session.client_secret });
+    } catch (error) {
+        console.error("Stripe Connect session error:", error.message);
+        res.status(500).json({ error: "Could not open Stripe payout setup." });
+    }
+});
+
+function normalizedServiceAddress(value) {
+    if (!value || typeof value !== "object") return null;
+    const address = {
+        line1: String(value.line1 || "").trim(),
+        line2: String(value.line2 || "").trim(),
+        city: String(value.city || "").trim(),
+        state: String(value.state || "").trim().toUpperCase(),
+        postal_code: String(value.postalCode || value.postal_code || "").trim(),
+        country: String(value.country || "US").trim().toUpperCase()
+    };
+    if (!address.line1 || !address.city || !address.state || !address.postal_code || address.country !== "US") return null;
+    return address;
+}
+
+function taxCodeForTask(task) {
+    const code = stripeTaskTaxCodes[task.category] || stripeTaskTaxCodes.default;
+    return typeof code === "string" && /^txcd_[0-9]+$/.test(code) ? code : null;
+}
+
+async function assertPlatformTaxReady(address) {
+    const settings = await stripe.tax.settings.retrieve();
+    if (settings.status !== "active") throw new Error("Stripe Tax settings need an active platform address before task payments can collect tax.");
+    const registrations = await stripe.tax.registrations.list({ limit: 100 });
+    const active = registrations.data.some(registration => {
+        if (registration.status !== "active" || registration.country !== address.country) return false;
+        if (address.country === "US") return registration.country_options?.us?.state === address.state;
+        return true;
+    });
+    if (!active) throw new Error(`Stripe has no active tax registration for ${address.state}. Add it after confirming QuickTasks' obligation with your tax advisor.`);
+}
+
+app.post("/api/tasks/:id/payment-intent", async (req, res) => {
+    if (!req.session.user) return res.status(401).json({ error: "You must be logged in." });
+    if (!stripe || !stripePublishableKey.startsWith("pk_test_")) return res.status(503).json({ error: "Stripe sandbox payments are not configured yet." });
+    try {
+        const task = await getTaskById(Number(req.params.id));
+        if (!task) return res.status(404).json({ error: "Task not found." });
+        if (task.posted_by !== req.session.user.id) return res.status(403).json({ error: "Only the task poster can pay." });
+        if (task.status !== "Accepted" || !task.accepted_by) return res.status(400).json({ error: "A worker must accept the task before the poster can pay." });
+        const connected = await db.prepare(`SELECT stripe_account_id, recipient_transfer_status FROM stripe_connected_accounts WHERE user_id = ?`).get(task.accepted_by);
+        if (connected?.recipient_transfer_status !== "active") return res.status(409).json({ error: "The worker needs to finish Stripe payout setup before you can pay." });
+        const address = normalizedServiceAddress(req.body?.serviceAddress);
+        if (!address) return res.status(400).json({ error: "Enter the full US address where the task is being done so Stripe Tax can calculate the correct tax." });
+        const taxCode = taxCodeForTask(task);
+        if (!taxCode) return res.status(503).json({ error: `Stripe Tax has no confirmed product tax code for ${task.category}.` });
+        await assertPlatformTaxReady(address);
+        const amountCents = Math.round(Number(task.pay) * 100);
+        if (!Number.isSafeInteger(amountCents) || amountCents < 50) return res.status(400).json({ error: "Task payment must be at least $0.50." });
+        const addressHash = crypto.createHash("sha256").update(JSON.stringify(address)).digest("hex");
+        let payment = await db.prepare(`SELECT * FROM task_payments WHERE task_id = ?`).get(task.id);
+        if (["paid", "refunded", "disputed"].includes(payment?.status)) return res.status(409).json({ error: "This task payment is already settled." });
+        if (payment?.status === "pending" && (payment.tax_address_hash !== addressHash || payment.tax_code !== taxCode)) {
+            const existing = await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
+            if (existing.status === "succeeded") {
+                await db.prepare(`UPDATE task_payments SET status = 'paid', updated_at = CURRENT_TIMESTAMP WHERE task_id = ?`).run(task.id);
+                return res.json({ success: true, paid: true });
+            }
+            if (existing.status === "processing") return res.status(409).json({ error: "Stripe is still processing this payment. Please wait before changing the payment address." });
+        }
+        if (payment?.status === "pending" && payment.tax_address_hash === addressHash && payment.tax_code === taxCode) {
+            const existing = await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id);
+            if (existing.status === "succeeded") {
+                await db.prepare(`UPDATE task_payments SET status = 'paid', updated_at = CURRENT_TIMESTAMP WHERE task_id = ?`).run(task.id);
+                return res.json({ success: true, paid: true });
+            }
+            if (["requires_payment_method", "requires_confirmation", "requires_action"].includes(existing.status) && existing.client_secret) {
+                return res.json({ clientSecret: existing.client_secret, taskAmountCents: payment.amount_cents,
+                    taxAmountCents: payment.tax_amount_cents, totalAmountCents: payment.total_amount_cents,
+                    applicationFeeCents: payment.application_fee_cents });
+            }
+            if (existing.status === "processing") return res.status(409).json({ error: "Stripe is still processing this payment. Please wait before retrying." });
+        }
+        let attempt = 0;
+        if (!payment) {
+            await db.prepare(`INSERT INTO task_payments (task_id, connected_account_id, amount_cents, currency, status) VALUES (?, ?, ?, 'usd', 'creating')`)
+                .run(task.id, connected.stripe_account_id, amountCents);
+        } else {
+            attempt = Number(payment.checkout_attempt || 0) + 1;
+            if (payment.stripe_payment_intent_id && payment.status === "pending") {
+                await stripe.paymentIntents.cancel(payment.stripe_payment_intent_id,
+                    {}, { idempotencyKey: `quicktasks-cancel-${task.id}-${attempt}` });
+            }
+            await db.prepare(`UPDATE task_payments SET connected_account_id = ?, amount_cents = ?, checkout_attempt = ?, transfer_status = 'held', status = 'creating', updated_at = CURRENT_TIMESTAMP WHERE task_id = ?`)
+                .run(connected.stripe_account_id, amountCents, attempt, task.id);
+        }
+        const taxCalculation = await stripe.tax.calculations.create({
+            currency: "usd",
+            line_items: [{ amount: amountCents, reference: `task-${task.id}`, tax_code: taxCode, tax_behavior: "exclusive" }],
+            customer_details: { address, address_source: "shipping" }
+        }, { idempotencyKey: `quicktasks-tax-${task.id}-${attempt}-${addressHash.slice(0, 16)}` });
+        const taxCents = Number(taxCalculation.tax_amount_exclusive || 0);
+        const totalCents = Number(taxCalculation.amount_total);
+        const feeCents = Math.floor(amountCents * applicationFeeBps / 10000);
+        if (!Number.isSafeInteger(totalCents) || totalCents < 50 || amountCents - feeCents <= 0) {
+            return res.status(400).json({ error: "Stripe calculated an invalid task payment amount." });
+        }
+        const intent = await stripe.paymentIntents.create({
+            amount: totalCents,
+            currency: "usd",
+            automatic_payment_methods: { enabled: true },
+            transfer_group: `task_${task.id}`,
+            hooks: { inputs: { tax: { calculation: taxCalculation.id } } },
+            metadata: { task_id: String(task.id), payer_id: String(task.posted_by), worker_id: String(task.accepted_by), tax_calculation_id: taxCalculation.id }
+        }, { idempotencyKey: `quicktasks-payment-${task.id}-${attempt}-${addressHash.slice(0, 16)}` });
+        await db.prepare(`UPDATE task_payments SET stripe_payment_intent_id = ?, stripe_tax_calculation_id = ?, connected_account_id = ?, amount_cents = ?, tax_amount_cents = ?, total_amount_cents = ?, application_fee_cents = ?, tax_code = ?, tax_address_hash = ?, transfer_status = 'held', status = 'pending', updated_at = CURRENT_TIMESTAMP WHERE task_id = ?`)
+            .run(intent.id, taxCalculation.id, connected.stripe_account_id, amountCents, taxCents, totalCents, feeCents, taxCode, addressHash, task.id);
+        res.json({ clientSecret: intent.client_secret, taskAmountCents: amountCents, taxAmountCents: taxCents,
+            totalAmountCents: totalCents, applicationFeeCents: feeCents });
+    } catch (error) {
+        console.error("Stripe PaymentIntent error:", error.message);
+        res.status(error.message.includes("Stripe Tax") ? 503 : 500).json({ error: error.message.includes("Stripe Tax")
+            ? error.message : "Could not start secure payment. Please try again." });
+    }
+});
+
+app.post("/api/tasks/:id/approve-payment", async (req, res) => {
+    if (!req.session.user) return res.status(401).json({ error: "You must be logged in." });
+    if (!stripe) return res.status(503).json({ error: "Stripe payments are not configured." });
+    try {
+        const task = await getTaskById(Number(req.params.id));
+        if (!task) return res.status(404).json({ error: "Task not found." });
+        if (task.posted_by !== req.session.user.id) return res.status(403).json({ error: "Only the task poster can approve the worker payment." });
+        if (task.status !== "Completed") return res.status(409).json({ error: "The worker must mark the task complete before you approve payment." });
+        const payment = await db.prepare(`SELECT * FROM task_payments WHERE task_id = ?`).get(task.id);
+        if (!payment || payment.status !== "paid") return res.status(409).json({ error: "The task payment has not completed successfully." });
+        if (payment.stripe_transfer_id || payment.transfer_status === "released") {
+            return res.json({ success: true, status: "released" });
+        }
+        if (payment.transfer_status === "refunded" || payment.transfer_status === "refunding") {
+            return res.status(409).json({ error: "This payment is being refunded and cannot be released." });
+        }
+        if (payment.transfer_status === "held") {
+            const claim = await db.prepare(`UPDATE task_payments SET transfer_status = 'releasing', updated_at = CURRENT_TIMESTAMP WHERE task_id = ? AND status = 'paid' AND transfer_status = 'held'`)
+                .run(task.id);
+            if (claim.changes === 0) return res.status(409).json({ error: "This payment is already being processed. Refresh and try again." });
+        }
+        const intent = await stripe.paymentIntents.retrieve(payment.stripe_payment_intent_id, { expand: ["latest_charge"] });
+        const charge = intent.latest_charge;
+        const chargeId = typeof charge === "string" ? charge : charge?.id;
+        if (!chargeId) throw new Error("The successful payment has no associated charge.");
+        const transferAmount = Number(payment.amount_cents) - Number(payment.application_fee_cents);
+        if (!Number.isSafeInteger(transferAmount) || transferAmount <= 0) throw new Error("The worker transfer amount is invalid.");
+        const transferGroup = `task_${task.id}`;
+        const priorTransfers = await stripe.transfers.list({
+            destination: payment.connected_account_id, transfer_group: transferGroup, limit: 100
+        });
+        const transfer = priorTransfers.data.find(item => item.metadata?.task_id === String(task.id)) ||
+            await stripe.transfers.create({
+                amount: transferAmount,
+                currency: "usd",
+                destination: payment.connected_account_id,
+                source_transaction: chargeId,
+                transfer_group: transferGroup,
+                metadata: { task_id: String(task.id), payment_intent_id: intent.id, release_approved_by: String(req.session.user.id) }
+            }, { idempotencyKey: `quicktasks-release-${task.id}` });
+        await withTransaction(async () => {
+            await db.prepare(`UPDATE task_payments SET stripe_transfer_id = ?, transfer_status = 'released', updated_at = CURRENT_TIMESTAMP WHERE task_id = ?`)
+                .run(transfer.id, task.id);
+            await createNotification(task.accepted_by, task.id, "payment_released", `The poster approved your completed task. Your Stripe transfer has been initiated.`);
+        });
+        res.json({ success: true, status: "released", transferId: transfer.id });
+    } catch (error) {
+        console.error("Stripe worker transfer error:", error.message);
+        try {
+            await db.prepare(`UPDATE task_payments SET transfer_status = 'held', updated_at = CURRENT_TIMESTAMP WHERE task_id = ? AND transfer_status = 'releasing' AND stripe_transfer_id IS NULL`)
+                .run(Number(req.params.id));
+        } catch {}
+        res.status(500).json({ error: "Could not release the worker payment. The held payment is safe to retry." });
+    }
+});
+
+app.post("/api/tasks/:id/refund", async (req, res) => {
+    if (!req.session.user) return res.status(401).json({ error: "You must be logged in." });
+    if (!stripe) return res.status(503).json({ error: "Stripe sandbox payments are not configured yet." });
+    try {
+        const task = await getTaskById(Number(req.params.id));
+        if (!task) return res.status(404).json({ error: "Task not found." });
+        if (task.posted_by !== req.session.user.id) return res.status(403).json({ error: "Only the task poster can refund this payment." });
+        const payment = await db.prepare(`SELECT * FROM task_payments WHERE task_id = ?`).get(task.id);
+        if (!payment || payment.status !== "paid") return res.status(409).json({ error: "Only a successfully paid task can be refunded." });
+        if (payment.stripe_transfer_id || payment.transfer_status === "released") return res.status(409).json({ error: "The worker payment was already released. Contact QuickTasks support for help." });
+        const claim = await db.prepare(`UPDATE task_payments SET transfer_status = 'refunding', updated_at = CURRENT_TIMESTAMP WHERE task_id = ? AND status = 'paid' AND transfer_status = 'held'`)
+            .run(task.id);
+        if (claim.changes === 0) return res.status(409).json({ error: "This payment is already being processed." });
+        const refund = await stripe.refunds.create({ payment_intent: payment.stripe_payment_intent_id },
+            { idempotencyKey: `quicktasks-refund-${task.id}` });
+        await db.prepare(`UPDATE task_payments SET status = ?, transfer_status = ?, refund_amount_cents = ?, updated_at = CURRENT_TIMESTAMP WHERE task_id = ?`)
+            .run(refund.status === "succeeded" ? "refunded" : "paid", refund.status === "succeeded" ? "refunded" : "refunding", Number(refund.amount || 0), task.id);
+        res.json({ success: true, status: refund.status });
+    } catch (error) {
+        console.error("Stripe refund error:", error.message);
+        try {
+            await db.prepare(`UPDATE task_payments SET transfer_status = 'held', updated_at = CURRENT_TIMESTAMP WHERE task_id = ? AND transfer_status = 'refunding' AND status = 'paid'`)
+                .run(Number(req.params.id));
+        } catch {}
+        res.status(500).json({ error: "Could not refund this task payment." });
+    }
 });
 
 
@@ -214,20 +645,26 @@ app.post("/api/auth/register", authRateLimit, async (req, res) => {
 
     const {
         username,
+        fullName,
         email,
-        password
+        password,
+        latitude,
+        longitude
     } = req.body;
 
 
     if (
         typeof username !== "string" ||
+        typeof fullName !== "string" ||
         typeof email !== "string" ||
-        typeof password !== "string"
+        typeof password !== "string" ||
+        typeof latitude !== "number" || !Number.isFinite(latitude) || latitude < -90 || latitude > 90 ||
+        typeof longitude !== "number" || !Number.isFinite(longitude) || longitude < -180 || longitude > 180
     ) {
 
         return res.status(400).json({
             error:
-                "Please provide a username, email, and password."
+                "Please provide a username, full name, email, password, and precise location."
         });
 
     }
@@ -235,6 +672,8 @@ app.post("/api/auth/register", authRateLimit, async (req, res) => {
 
     const cleanUsername =
         username.trim();
+
+    const cleanFullName = fullName.trim().replace(/\s+/g, " ");
 
     const cleanEmail =
         email.trim().toLowerCase();
@@ -250,6 +689,12 @@ app.post("/api/auth/register", authRateLimit, async (req, res) => {
                 "Username must be between 2 and 20 characters."
         });
 
+    }
+
+    if (cleanFullName.length < 2 || cleanFullName.length > 100) {
+        return res.status(400).json({
+            error: "Please enter your full name (2 to 100 characters)."
+        });
     }
 
 
@@ -317,13 +762,19 @@ app.post("/api/auth/register", authRateLimit, async (req, res) => {
                 INSERT INTO users (
                     username,
                     email,
-                    password_hash
+                    password_hash,
+                    full_name,
+                    location_latitude,
+                    location_longitude
                 )
-                VALUES (?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
             `).run(
                 cleanUsername,
                 cleanEmail,
-                passwordHash
+                passwordHash,
+                cleanFullName,
+                latitude,
+                longitude
             );
 
 
@@ -338,7 +789,9 @@ app.post("/api/auth/register", authRateLimit, async (req, res) => {
                 cleanUsername,
 
             email:
-                cleanEmail
+                cleanEmail,
+
+            has_location: true
 
         };
 
@@ -419,7 +872,8 @@ app.post("/api/auth/login", authRateLimit, async (req, res) => {
                 id,
                 username,
                 email,
-                password_hash
+                password_hash,
+                location_latitude IS NOT NULL AS has_location
 
             FROM users
 
@@ -467,7 +921,10 @@ app.post("/api/auth/login", authRateLimit, async (req, res) => {
                     user.username,
 
                 email:
-                    user.email
+                    user.email,
+
+                has_location:
+                    Boolean(user.has_location)
 
             };
 
@@ -505,12 +962,21 @@ app.get("/api/auth/me", async (req, res) => {
     }
 
 
+    const user = await db.prepare(`
+        SELECT id, username, email,
+            (location_latitude IS NOT NULL AND location_longitude IS NOT NULL) AS has_location
+        FROM users WHERE id = ?
+    `).get(req.session.user.id);
+
+    if (!user) {
+        return res.status(401).json({ authenticated: false });
+    }
+
     res.json({
 
         authenticated: true,
 
-        user:
-            req.session.user
+        user
 
     });
 
@@ -577,7 +1043,9 @@ app.post("/api/tasks", async (req, res) => {
         description,
         pay,
         location,
-        category
+        category,
+        latitude,
+        longitude
     } = req.body;
 
 
@@ -629,8 +1097,26 @@ app.post("/api/tasks", async (req, res) => {
 
     }
 
+    const suppliedTaskLocation = latitude !== undefined || longitude !== undefined;
+    if (suppliedTaskLocation && (
+        typeof latitude !== "number" || !Number.isFinite(latitude) || latitude < -90 || latitude > 90 ||
+        typeof longitude !== "number" || !Number.isFinite(longitude) || longitude < -180 || longitude > 180
+    )) {
+        return res.status(400).json({ error: "Choose a valid precise location for this task." });
+    }
+
 
     try {
+
+        const savedLocation = suppliedTaskLocation
+            ? null
+            : await db.prepare(`SELECT location_latitude, location_longitude FROM users WHERE id = ?`)
+                .get(req.session.user.id);
+        const taskLatitude = suppliedTaskLocation ? latitude : savedLocation?.location_latitude;
+        const taskLongitude = suppliedTaskLocation ? longitude : savedLocation?.location_longitude;
+        if (taskLatitude === null || taskLatitude === undefined || taskLongitude === null || taskLongitude === undefined) {
+            return res.status(400).json({ error: "Share your precise location before posting a task." });
+        }
 
         const result =
             await db.prepare(`
@@ -640,10 +1126,12 @@ app.post("/api/tasks", async (req, res) => {
                     category,
                     pay,
                     location,
+                    location_latitude,
+                    location_longitude,
                     posted_by
                 )
 
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
 
                 name.trim(),
@@ -656,6 +1144,10 @@ app.post("/api/tasks", async (req, res) => {
                 Math.round(pay * 100) / 100,
 
                 location.trim(),
+
+                taskLatitude,
+
+                taskLongitude,
 
                 req.session.user.id
 
@@ -710,6 +1202,10 @@ app.get("/api/tasks", async (req, res) => {
 
         const page = Number(req.query.page ?? 1);
         const limit = Number(req.query.limit ?? 30);
+        const requestedSort = String(req.query.sort || "nearby");
+        const sort = ["nearby", "newest", "highest", "lowest"].includes(requestedSort)
+            ? requestedSort
+            : "nearby";
 
         if (!Number.isSafeInteger(page) || page < 1 ||
             !Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
@@ -724,6 +1220,40 @@ app.get("/api/tasks", async (req, res) => {
         ).get();
         const total = Number(totalRow.total);
         const offset = (page - 1) * limit;
+        const viewerLocation = req.session.user
+            ? await db.prepare(`SELECT location_latitude, location_longitude FROM users WHERE id = ?`)
+                .get(req.session.user.id)
+            : null;
+        const hasViewerLocation = viewerLocation?.location_latitude !== null &&
+            viewerLocation?.location_latitude !== undefined &&
+            viewerLocation?.location_longitude !== null &&
+            viewerLocation?.location_longitude !== undefined &&
+            Number.isFinite(Number(viewerLocation.location_latitude)) &&
+            Number.isFinite(Number(viewerLocation.location_longitude));
+        let distanceSelect = "NULL AS distance_miles";
+        const queryArgs = [];
+        if (hasViewerLocation) {
+            const haversine = `(
+                POWER(SIN(RADIANS(tasks.location_latitude - ?) / 2), 2) +
+                COS(RADIANS(?)) * COS(RADIANS(tasks.location_latitude)) *
+                POWER(SIN(RADIANS(tasks.location_longitude - ?) / 2), 2)
+            )`;
+            distanceSelect = `CASE
+                WHEN tasks.location_latitude IS NULL OR tasks.location_longitude IS NULL THEN NULL
+                ELSE 7917.5226 * ASIN(SQRT(CASE WHEN ${haversine} > 1 THEN 1 ELSE ${haversine} END))
+            END AS distance_miles`;
+            const lat = Number(viewerLocation.location_latitude);
+            const lon = Number(viewerLocation.location_longitude);
+            queryArgs.push(lat, lat, lon, lat, lat, lon);
+        }
+        let orderBy = "tasks.created_at DESC, tasks.id DESC";
+        if (sort === "nearby" && hasViewerLocation) {
+            orderBy = "distance_miles ASC NULLS LAST, tasks.created_at DESC, tasks.id DESC";
+        } else if (sort === "highest") {
+            orderBy = "tasks.pay DESC, tasks.created_at DESC, tasks.id DESC";
+        } else if (sort === "lowest") {
+            orderBy = "tasks.pay ASC, tasks.created_at DESC, tasks.id DESC";
+        }
 
         const tasks =
             await db.prepare(`
@@ -738,6 +1268,11 @@ app.get("/api/tasks", async (req, res) => {
                     tasks.accepted_by,
                     tasks.status,
                     tasks.created_at,
+                    ${distanceSelect},
+                    (SELECT status FROM task_payments WHERE task_id = tasks.id) AS payment_status,
+                    (SELECT stripe_transfer_id FROM task_payments WHERE task_id = tasks.id) AS payment_transfer_id,
+                    (SELECT transfer_status FROM task_payments WHERE task_id = tasks.id) AS payment_transfer_status,
+                    EXISTS (SELECT 1 FROM stripe_connected_accounts AS payout_account WHERE payout_account.user_id = tasks.accepted_by AND payout_account.recipient_transfer_status = 'active') AS worker_payouts_ready,
 
                     poster.username
                         AS posted_by_username,
@@ -753,11 +1288,9 @@ app.get("/api/tasks", async (req, res) => {
                 LEFT JOIN users AS accepted
                     ON tasks.accepted_by = accepted.id
 
-                ORDER BY
-                    tasks.created_at DESC,
-                    tasks.id DESC
+                ORDER BY ${orderBy}
                 LIMIT ? OFFSET ?
-            `).all(limit, offset);
+            `).all(...queryArgs, limit, offset);
 
 
         res.json({
@@ -1005,7 +1538,6 @@ app.put(
 
             }
 
-
             if (
                 task.accepted_by !==
                 userId
@@ -1016,6 +1548,11 @@ app.put(
                         "Only the person who accepted this task can complete it."
                 });
 
+            }
+
+            const payment = await db.prepare(`SELECT status FROM task_payments WHERE task_id = ?`).get(taskId);
+            if (payment?.status !== "paid") {
+                return res.status(409).json({ error: "The poster must pay before work can be marked complete." });
             }
 
 
@@ -1418,6 +1955,36 @@ app.delete(
 
 
 // ========================================
+// UPDATE PRECISE LOCATION
+// ========================================
+
+app.put("/api/users/location", async (req, res) => {
+    if (!req.session.user) {
+        return res.status(401).json({ error: "You must be logged in to update your location." });
+    }
+
+    const { latitude, longitude } = req.body;
+    if (typeof latitude !== "number" || !Number.isFinite(latitude) || latitude < -90 || latitude > 90 ||
+        typeof longitude !== "number" || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+        return res.status(400).json({ error: "Please share a valid precise location." });
+    }
+
+    try {
+        await db.prepare(`
+            UPDATE users
+            SET location_latitude = ?, location_longitude = ?
+            WHERE id = ?
+        `).run(latitude, longitude, req.session.user.id);
+        req.session.user.has_location = true;
+        res.json({ success: true, has_location: true });
+    } catch (error) {
+        console.error("Update location error:", error.message);
+        res.status(500).json({ error: "Could not update your precise location." });
+    }
+});
+
+
+// ========================================
 // UPDATE USER PROFILE
 // ========================================
 
@@ -1490,8 +2057,10 @@ app.put(
                         id,
                         username,
                         email,
+                        full_name,
                         bio,
                         created_at,
+                        (users.location_latitude IS NOT NULL AND users.location_longitude IS NOT NULL) AS has_location,
                         user_profile_images.updated_at AS avatar_updated_at,
                         (SELECT COUNT(*) FROM tasks
                          WHERE posted_by = users.id) AS posted_count,
@@ -1569,8 +2138,10 @@ app.get(
                         id,
                         username,
                         email,
+                        full_name,
                         bio,
                         created_at,
+                        (users.location_latitude IS NOT NULL AND users.location_longitude IS NOT NULL) AS has_location,
                         user_profile_images.updated_at AS avatar_updated_at,
                         (SELECT COUNT(*) FROM tasks
                          WHERE posted_by = users.id) AS posted_count,

@@ -8,7 +8,12 @@ const API = "/api";
 const MAX_MESSAGE_IMAGE_BYTES = 700 * 1024;
 
 let currentUser = null;
-let squarespacePaymentUrl = null;
+let stripePaymentsEnabled = false;
+let stripePublishableKey = null;
+let stripeClient = null;
+let stripeConnectInstance = null;
+let activePaymentTaskId = null;
+let activePaymentElements = null;
 let tasks = [];
 let taskPage = 0;
 let hasMoreTasks = false;
@@ -57,6 +62,67 @@ async function apiRequest(endpoint, options = {}) {
 function getElement(id) {
     return document.getElementById(id);
 }
+
+let locationConsentAction = null;
+
+function getPreciseLocation() {
+    return new Promise((resolve, reject) => {
+        if (!window.isSecureContext || !navigator.geolocation) {
+            reject(new Error("Precise location is available only in a secure browser context."));
+            return;
+        }
+        navigator.geolocation.getCurrentPosition(position => {
+            resolve({
+                latitude: position.coords.latitude,
+                longitude: position.coords.longitude,
+                accuracy: position.coords.accuracy
+            });
+        }, error => {
+            const message = error.code === error.PERMISSION_DENIED
+                ? "Location access was denied. Allow it in your browser settings to continue."
+                : error.code === error.POSITION_UNAVAILABLE
+                    ? "Your device could not determine its location. Check device location settings and try again."
+                    : "The location request timed out. Try again.";
+            reject(new Error(message));
+        }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+    });
+}
+
+function setLocationStatus(id, message, isError = false) {
+    const element = getElement(id);
+    if (!element) return;
+    element.textContent = message;
+    element.classList.toggle("isError", isError);
+}
+
+function openLocationConsent(action) {
+    const dialog = getElement("locationConsentDialog");
+    if (!dialog) return;
+    locationConsentAction = action;
+    setLocationStatus("locationDialogStatus", "");
+    getElement("confirmLocationConsent").disabled = false;
+    dialog.showModal();
+}
+
+getElement("cancelLocationConsent")?.addEventListener("click", () => {
+    getElement("locationConsentDialog")?.close();
+    locationConsentAction = null;
+});
+
+getElement("confirmLocationConsent")?.addEventListener("click", async () => {
+    const button = getElement("confirmLocationConsent");
+    button.disabled = true;
+    setLocationStatus("locationDialogStatus", "Finding your location...");
+    try {
+        const position = await getPreciseLocation();
+        await locationConsentAction?.(position);
+        getElement("locationConsentDialog")?.close();
+        locationConsentAction = null;
+    } catch (error) {
+        setLocationStatus("locationDialogStatus", error.message, true);
+        button.disabled = false;
+    }
+});
 
 function escapeHTML(value) {
     return String(value ?? "").replace(/[&<>"']/g, character => ({
@@ -134,6 +200,8 @@ async function prepareImageUpload(file, maxDimension, maxBytes) {
 
 let signupPhotoPreviewUrl = null;
 let signupSubmitting = false;
+let signupPreciseLocation = null;
+let taskPreciseLocation = null;
 
 function setSignupStep(step) {
     const screens = [
@@ -147,7 +215,7 @@ function setSignupStep(step) {
 
     const labels = {
         1: "Account details",
-        2: "Your profile",
+        2: "Location and profile",
         3: "Complete"
     };
     if (getElement("signupStepLabel")) {
@@ -163,15 +231,19 @@ function setSignupStep(step) {
 
 function validateSignupDetails() {
     const username = getElement("username")?.value.trim() || "";
+    const fullName = getElement("fullName")?.value.trim() || "";
     const email = getElement("email");
     const password = getElement("password")?.value || "";
     const confirmation = getElement("confirmPassword")?.value || "";
 
-    if (!username || !email?.value.trim() || !password || !confirmation) {
-        return "Fill in your username, email, and both password boxes.";
+    if (!username || !fullName || !email?.value.trim() || !password || !confirmation) {
+        return "Fill in your username, full name, email, and both password boxes.";
     }
     if (username.length < 2 || username.length > 20) {
         return "Your username must be between 2 and 20 characters.";
+    }
+    if (fullName.length < 2 || fullName.length > 100) {
+        return "Enter your full name (2 to 100 characters).";
     }
     if (!email.checkValidity()) {
         return "Enter a valid email address.";
@@ -254,7 +326,18 @@ async function finishAccountCreation({ skipProfile = false } = {}) {
         return;
     }
 
+    if (!signupPreciseLocation) {
+        setSignupProfileMessage("Share your precise location to finish creating your account.", true);
+        openLocationConsent(position => {
+            signupPreciseLocation = position;
+            setLocationStatus("signupLocationMessage", "Precise location received. Your coordinates stay private.");
+            setSignupProfileMessage("");
+        });
+        return;
+    }
+
     const username = getElement("username").value.trim();
+    const fullName = getElement("fullName").value.trim();
     const email = getElement("email").value.trim();
     const password = getElement("password").value;
     const bio = skipProfile ? "" : (getElement("signupBio")?.value.trim() || "");
@@ -274,7 +357,14 @@ async function finishAccountCreation({ skipProfile = false } = {}) {
     try {
         await apiRequest("/auth/register", {
             method: "POST",
-            body: JSON.stringify({ username, email, password })
+            body: JSON.stringify({
+                username,
+                fullName,
+                email,
+                password,
+                latitude: signupPreciseLocation.latitude,
+                longitude: signupPreciseLocation.longitude
+            })
         });
     } catch (error) {
         setSignupProfileMessage(error.message || "Could not create your account.", true);
@@ -335,6 +425,14 @@ getElement("accountCreationForm")?.addEventListener("submit", event => {
 getElement("profileCreationForm")?.addEventListener("submit", event => {
     event.preventDefault();
     finishAccountCreation();
+});
+
+getElement("shareSignupLocation")?.addEventListener("click", () => {
+    openLocationConsent(position => {
+        signupPreciseLocation = position;
+        setLocationStatus("signupLocationMessage", "Precise location received. Your coordinates stay private.");
+        setSignupProfileMessage("");
+    });
 });
 
 getElement("backToAccount")?.addEventListener("click", () => {
@@ -422,12 +520,12 @@ async function initializeApp() {
 
     try {
         const paymentConfig = await apiRequest("/payments/config");
-        squarespacePaymentUrl = paymentConfig.squarespaceEnabled
-            ? paymentConfig.squarespacePaymentUrl
-            : null;
+        stripePaymentsEnabled = Boolean(paymentConfig.stripeEnabled);
+        stripePublishableKey = paymentConfig.stripePublishableKey || null;
 
         const result = await apiRequest("/auth/me");
         currentUser = result.user || result;
+        updateLocationPrompt();
 
         const welcome = getElement("welcomeMessage");
         if (welcome) {
@@ -446,6 +544,32 @@ async function initializeApp() {
     }
 }
 
+function updateLocationPrompt() {
+    const prompt = getElement("locationPrompt");
+    if (prompt) prompt.classList.toggle("hidden", Boolean(currentUser?.has_location));
+}
+
+getElement("shareCurrentLocation")?.addEventListener("click", () => {
+    openLocationConsent(async position => {
+        await apiRequest("/users/location", {
+            method: "PUT",
+            body: JSON.stringify({ latitude: position.latitude, longitude: position.longitude })
+        });
+        currentUser.has_location = true;
+        updateLocationPrompt();
+        await loadTasksFromBackend();
+    });
+});
+
+getElement("pinTaskLocation")?.addEventListener("click", () => {
+    openLocationConsent(position => {
+        taskPreciseLocation = position;
+        const accuracy = Math.max(1, Math.round(position.accuracy));
+        const status = getElement("taskLocationStatus");
+        if (status) status.textContent = `Task pinned here (device accuracy about ${accuracy} m).`;
+    });
+});
+
 document.addEventListener("DOMContentLoaded", initializeApp);
 
 document.addEventListener("visibilitychange", () => {
@@ -462,7 +586,8 @@ document.addEventListener("visibilitychange", () => {
 async function loadTasksFromBackend({ append = false } = {}) {
     try {
         const page = append ? taskPage + 1 : 1;
-        const result = await apiRequest(`/tasks?page=${page}&limit=${taskPageSize}`);
+        const sort = getElement("sortTasks")?.value || "nearby";
+        const result = await apiRequest(`/tasks?page=${page}&limit=${taskPageSize}&sort=${encodeURIComponent(sort)}`);
 
         const incoming = Array.isArray(result)
             ? result
@@ -497,7 +622,6 @@ function displayTasks() {
 
     const search = (getElement("taskSearch")?.value || "").toLowerCase();
     const category = getElement("categoryFilter")?.value || "all";
-    const sort = getElement("sortTasks")?.value || "newest";
 
     let filtered = tasks.filter(task => {
         const name = task.name || "";
@@ -526,12 +650,6 @@ function displayTasks() {
 
         return matchesSearch && matchesCategory && matchesView;
     });
-
-    if (sort === "highest") {
-        filtered.sort((a, b) => Number(b.pay) - Number(a.pay));
-    } else if (sort === "lowest") {
-        filtered.sort((a, b) => Number(a.pay) - Number(b.pay));
-    }
 
     container.innerHTML = "";
 
@@ -632,7 +750,12 @@ function createTaskCard(task) {
 
     const location = document.createElement("p");
     location.className = "taskLocation";
-    location.textContent = task.location;
+    const distance = task.distance_miles === null || task.distance_miles === undefined
+        ? null
+        : Number(task.distance_miles);
+    location.textContent = distance === null || !Number.isFinite(distance)
+        ? task.location
+        : `${task.location} · ${distance < 0.1 ? "under 0.1" : distance.toFixed(1)} mi away`;
 
     const category = document.createElement("span");
     category.className = "taskCategory";
@@ -656,8 +779,15 @@ function createTaskCard(task) {
     if (task.status === "Available" && !isOwner) {
         addButton("Accept Task", "acceptButton", () => acceptTask(task.id));
     }
-    if (task.status === "Accepted" && isAcceptedByMe) {
+    if (task.status === "Accepted" && isAcceptedByMe && task.payment_status === "paid") {
         addButton("Mark Complete", "acceptButton completeButton", () => completeTask(task.id));
+    } else if (task.status === "Accepted" && isAcceptedByMe) {
+        const paymentNotice = document.createElement("span");
+        paymentNotice.className = "taskPaymentNotice";
+        paymentNotice.textContent = task.payment_status === "pending"
+            ? "The poster is processing payment before work begins."
+            : "Waiting for the poster to pay before work begins.";
+        buttons.append(paymentNotice);
     }
     if (task.status === "Accepted" && (isOwner || isAcceptedByMe)) {
         addButton("Message", "messageButton", () => openConversation(task.id));
@@ -665,10 +795,54 @@ function createTaskCard(task) {
     if (task.status === "Completed" && (isOwner || isAcceptedByMe)) {
         addButton("Rate User", "rateButton", () => openRatingModal(task.id));
     }
-    if (task.status === "Completed" && isOwner && squarespacePaymentUrl) {
-        addButton(`Pay $${Number(task.pay).toFixed(2)} by card`, "messageButton", () => {
-            window.open(squarespacePaymentUrl, "_blank", "noopener,noreferrer");
-        });
+    if (task.status === "Accepted" && isOwner && task.payment_status === "paid") {
+        const paid = document.createElement("span");
+        paid.className = "taskPaymentNotice";
+        paid.textContent = "Payment received. Worker payout waits for your approval.";
+        buttons.append(paid);
+    } else if (task.status === "Accepted" && isOwner && task.payment_status === "pending") {
+        const paymentPending = document.createElement("span");
+        paymentPending.className = "taskPaymentNotice";
+        paymentPending.textContent = "Payment processing";
+        buttons.append(paymentPending);
+    } else if (task.status === "Accepted" && isOwner && stripePaymentsEnabled && task.worker_payouts_ready) {
+        addButton(`Pay $${Number(task.pay).toFixed(2)} before work`, "messageButton", () => payTask(task.id));
+    } else if (task.status === "Accepted" && isOwner && stripePaymentsEnabled && !task.worker_payouts_ready) {
+        const payoutNotice = document.createElement("span");
+        payoutNotice.className = "taskPaymentNotice";
+        payoutNotice.textContent = "Worker needs to set up Stripe payouts before payment.";
+        buttons.append(payoutNotice);
+    }
+    if (task.status === "Completed" && isAcceptedByMe && task.payment_status === "paid" && !task.payment_transfer_id) {
+        const waiting = document.createElement("span");
+        waiting.className = "taskPaymentNotice";
+        waiting.textContent = "Waiting for the poster to approve the completed task.";
+        buttons.append(waiting);
+    }
+    if (task.status === "Completed" && isOwner && task.payment_status === "paid" && task.payment_transfer_status === "releasing") {
+        const releasing = document.createElement("span");
+        releasing.className = "taskPaymentNotice";
+        releasing.textContent = "Payment release processing";
+        buttons.append(releasing);
+    } else if (task.status === "Completed" && isOwner && task.payment_status === "paid" && !task.payment_transfer_id) {
+        addButton("Approve & release payment", "acceptButton", () => approveTaskPayment(task.id));
+        addButton("Request full refund", "secondaryButton", () => refundTask(task.id));
+    } else if (task.status === "Completed" && isOwner && task.payment_status === "paid" && task.payment_transfer_id) {
+        const released = document.createElement("span");
+        released.className = "taskStatus statusCompleted";
+        released.textContent = "Transfer initiated";
+        buttons.append(released);
+    } else if (task.status === "Completed" && isOwner && task.payment_status === "pending") {
+        const paymentPending = document.createElement("span");
+        paymentPending.className = "taskPaymentNotice";
+        paymentPending.textContent = "Payment processing";
+        buttons.append(paymentPending);
+    }
+    if (task.status === "Completed" && isAcceptedByMe && task.payment_transfer_id) {
+        const released = document.createElement("span");
+        released.className = "taskPaymentNotice";
+        released.textContent = "The poster approved the task and Stripe transfer was initiated.";
+        buttons.append(released);
     }
     if (isOwner && task.status === "Available") {
         addButton("Edit", "editButton", () => editTask(task.id));
@@ -680,6 +854,114 @@ function createTaskCard(task) {
     card.append(location, category, description, buttons);
 
     return card;
+}
+
+function payTask(taskId) {
+    activePaymentTaskId = taskId;
+    getElement("paymentAddressForm")?.classList.remove("hidden");
+    getElement("paymentConfirmationSection")?.classList.add("hidden");
+    getElement("paymentModalStatus").textContent = "";
+    getElement("paymentTaskName").textContent = tasks.find(task => task.id === taskId)?.name || "Accepted task";
+    getElement("paymentModal")?.classList.remove("hidden");
+}
+
+function closePaymentModal() {
+    getElement("paymentModal")?.classList.add("hidden");
+    getElement("paymentElement")?.replaceChildren();
+    activePaymentElements = null;
+    activePaymentTaskId = null;
+}
+
+window.closePaymentModal = closePaymentModal;
+
+getElement("paymentAddressForm")?.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!activePaymentTaskId || !stripePaymentsEnabled || !stripePublishableKey) return;
+    const form = event.currentTarget;
+    const formData = new FormData(form);
+    const address = {
+        line1: String(formData.get("line1") || "").trim(),
+        line2: String(formData.get("line2") || "").trim(),
+        city: String(formData.get("city") || "").trim(),
+        state: String(formData.get("state") || "").trim().toUpperCase(),
+        postalCode: String(formData.get("postalCode") || "").trim(),
+        country: "US"
+    };
+    const button = getElement("paymentAddressContinue");
+    const status = getElement("paymentModalStatus");
+    button.disabled = true;
+    status.textContent = "Calculating tax and preparing payment…";
+    try {
+        const payment = await apiRequest(`/tasks/${activePaymentTaskId}/payment-intent`, {
+            method: "POST",
+            body: JSON.stringify({ serviceAddress: address })
+        });
+        if (payment.paid) {
+            await loadTasksFromBackend();
+            closePaymentModal();
+            return;
+        }
+        stripeClient = stripeClient || await window.QuickTasksStripe.loadStripe(stripePublishableKey);
+        activePaymentElements = stripeClient.elements({ clientSecret: payment.clientSecret });
+        getElement("paymentElement")?.replaceChildren();
+        activePaymentElements.create("payment").mount(getElement("paymentElement"));
+        const summary = getElement("paymentAmountSummary");
+        summary.textContent = `Task $${(payment.taskAmountCents / 100).toFixed(2)} · Tax $${(payment.taxAmountCents / 100).toFixed(2)} · Total $${(payment.totalAmountCents / 100).toFixed(2)}`;
+        form.classList.add("hidden");
+        getElement("paymentConfirmationSection")?.classList.remove("hidden");
+        status.textContent = "Review the total, then enter your payment details.";
+    } catch (error) {
+        status.textContent = error.message || "Could not prepare the payment.";
+        status.classList.add("isError");
+    } finally {
+        button.disabled = false;
+    }
+});
+
+getElement("confirmTaskPayment")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    const status = getElement("paymentModalStatus");
+    if (!stripeClient || !activePaymentElements || !activePaymentTaskId) return;
+    button.disabled = true;
+    status.textContent = "Confirming payment…";
+    try {
+        const result = await stripeClient.confirmPayment({
+            elements: activePaymentElements,
+            confirmParams: { return_url: `${window.location.origin}/?payment=success` },
+            redirect: "if_required"
+        });
+        if (result.error) throw new Error(result.error.message || "Your payment could not be completed.");
+        status.textContent = result.paymentIntent?.status === "succeeded"
+            ? "Payment complete. Updating the task…"
+            : "Payment submitted. Stripe is processing it…";
+        await loadTasksFromBackend();
+        if (result.paymentIntent?.status === "succeeded") closePaymentModal();
+    } catch (error) {
+        status.textContent = error.message || "Your payment could not be completed.";
+        status.classList.add("isError");
+    } finally {
+        button.disabled = false;
+    }
+});
+
+async function refundTask(taskId) {
+    if (!window.confirm("Request a full refund? The worker has not been paid yet. Stripe will return the task payment.")) return;
+    try {
+        await apiRequest(`/tasks/${taskId}/refund`, { method: "POST" });
+        await loadTasksFromBackend();
+    } catch (error) {
+        alert(error.message || "Could not refund this payment.");
+    }
+}
+
+async function approveTaskPayment(taskId) {
+    if (!window.confirm("Approve this completed task and release the worker's payment?")) return;
+    try {
+        await apiRequest(`/tasks/${taskId}/approve-payment`, { method: "POST" });
+        await loadTasksFromBackend();
+    } catch (error) {
+        alert(error.message);
+    }
 }
 
 // ==========================================
@@ -883,13 +1165,18 @@ getElement("loadMoreTasks")?.addEventListener("click", () =>
     loadTasksFromBackend({ append: true })
 );
 
-["taskSearch", "categoryFilter", "sortTasks"].forEach(id => {
+["taskSearch", "categoryFilter"].forEach(id => {
     const element = getElement(id);
 
     if (element) {
         element.addEventListener("input", displayTasks);
         element.addEventListener("change", displayTasks);
     }
+});
+
+getElement("sortTasks")?.addEventListener("change", () => {
+    taskPage = 0;
+    loadTasksFromBackend();
 });
 
 // ==========================================
@@ -963,7 +1250,11 @@ async function postTask() {
                 description,
                 pay: Number(pay),
                 location,
-                category
+                category,
+                ...(taskPreciseLocation ? {
+                    latitude: taskPreciseLocation.latitude,
+                    longitude: taskPreciseLocation.longitude
+                } : {})
             })
         });
 
@@ -971,6 +1262,9 @@ async function postTask() {
         getElement("taskDescription").value = "";
         getElement("taskPay").value = "";
         getElement("taskLocation").value = "";
+        taskPreciseLocation = null;
+        const taskLocationStatus = getElement("taskLocationStatus");
+        if (taskLocationStatus) taskLocationStatus.textContent = "Tasks use your saved location unless you pin a different spot.";
 
         await loadTasksFromBackend();
         await updateProfile();
@@ -1057,6 +1351,8 @@ async function updateProfile() {
         const username = profile.username || currentUser.username;
         const email = profile.email || currentUser.email || "";
         const bio = profile.bio || "";
+        currentUser.has_location = Boolean(profile.has_location);
+        updateLocationPrompt();
 
         if (getElement("profileUsername")) {
             getElement("profileUsername").textContent = username;
@@ -1167,6 +1463,7 @@ async function openProfileModal(username, editable = false) {
             getElement("profileEditorStatus").textContent = "";
             getElement("profileEditorStatus")?.classList.remove("isError");
             getElement("removeProfilePictureButton")?.classList.toggle("hidden", !user.avatar_updated_at);
+            refreshStripePayoutStatus();
         }
 
         if (getElement("profileModal")) {
@@ -1185,6 +1482,58 @@ async function openMyProfile() {
 }
 
 getElement("myProfileButton")?.addEventListener("click", openMyProfile);
+
+async function refreshStripePayoutStatus() {
+    const button = getElement("stripePayoutButton");
+    const status = getElement("stripePayoutStatus");
+    if (!button || !status) return;
+    button.classList.toggle("hidden", !stripePaymentsEnabled);
+    if (!stripePaymentsEnabled) {
+        status.textContent = "Stripe payouts are not configured yet.";
+        return;
+    }
+    try {
+        const result = await apiRequest("/payments/status");
+        button.textContent = result.canReceivePayments ? "Review Stripe payout details" : "Set up Stripe payouts";
+        status.textContent = result.canReceivePayments
+            ? "Your Stripe transfer capability is active."
+            : "Finish Stripe's requested steps to activate payouts.";
+    } catch (error) {
+        status.textContent = error.message || "Could not check Stripe payout status.";
+    }
+}
+
+getElement("stripePayoutButton")?.addEventListener("click", async () => {
+    const status = getElement("stripePayoutStatus");
+    const button = getElement("stripePayoutButton");
+    button.disabled = true;
+    status.textContent = "Opening Stripe setup…";
+    try {
+        if (!window.QuickTasksStripe || !stripePublishableKey) throw new Error("Stripe Connect is not configured yet.");
+        if (!stripeConnectInstance) {
+            stripeConnectInstance = window.QuickTasksStripe.loadConnectAndInitialize({
+                publishableKey: stripePublishableKey,
+                fetchClientSecret: async () => {
+                    const result = await apiRequest("/payments/connect/session", { method: "POST" });
+                    return result.clientSecret;
+                },
+                appearance: { variables: { colorPrimary: "#2f7358", colorText: "#202b25" } }
+            });
+            const banner = stripeConnectInstance.create("notification-banner");
+            const onboarding = stripeConnectInstance.create("account-onboarding");
+            onboarding.setOnExit(() => refreshStripePayoutStatus());
+            getElement("stripeNotificationBanner")?.replaceChildren(banner);
+            getElement("stripeConnectElement")?.replaceChildren(onboarding);
+        }
+        getElement("stripeConnectElement")?.scrollIntoView({ behavior: "smooth", block: "center" });
+        status.textContent = "Complete the embedded Stripe steps below.";
+    } catch (error) {
+        status.textContent = error.message || "Could not open Stripe setup.";
+        status.classList.add("isError");
+        button.disabled = false;
+    }
+    button.disabled = false;
+});
 
 function setProfileEditorStatus(message, isError = false) {
     const status = getElement("profileEditorStatus");

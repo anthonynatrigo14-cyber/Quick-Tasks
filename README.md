@@ -11,7 +11,7 @@ Quick Tasks is a small local marketplace. Someone posts a nearby job; another pe
 - `public/` — the website people see: HTML, CSS, and browser JavaScript.
 - `backend/server.js` — Express routes, login sessions, and marketplace rules.
 - `backend/database.js` — creates the database tables and validation rules.
-- `backend/database-adapter.js` — uses a local SQLite file while developing, or Turso Cloud when its environment variables are present.
+- `backend/database-adapter.js` — uses local SQLite in development and can use Supabase Postgres or the temporary Turso fallback in production.
 - `backend/database-rate-limit-store.js` — shares sign-in limits through the database across Vercel instances, while storing a hash instead of a raw IP address.
 - `backend/sqlite-session-store.js` — keeps login sessions in the same database.
 - `server.js` — the root Express entry point that Vercel detects.
@@ -34,21 +34,39 @@ By default the app creates `backend/quicktasks.db`. You can set `QUICKTASKS_DB_P
 
 ## Put it on Vercel
 
-Vercel runs the Express backend as a function and serves `public/` as static website files. A local SQLite file cannot be the live database because Vercel can start multiple separate server instances and their local files are temporary. Quick Tasks is prepared to use Turso Cloud, a SQLite-compatible hosted database.
+Vercel runs the Express backend as a function and serves `public/` as static website files. A local SQLite file cannot be the live database because Vercel can start multiple separate server instances and their local files are temporary. Quick Tasks uses Supabase Postgres when `SUPABASE_DATABASE_URL` is configured, with Turso retained as a legacy fallback during development.
 
 The Vercel project **quick-tasks** is already created, set to Node.js 22, and deployed. The public production URL is [quick-tasks-seven.vercel.app](https://quick-tasks-seven.vercel.app/). Standard Protection leaves that production URL open and keeps preview deployment links behind team sign-in.
 
-The free Turso Starter database **quicktasks-production** is in US East (Virginia) and connected to the Vercel project for **Production only**. Its `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` values are stored as sensitive Vercel environment variables. The app also has a sensitive `SESSION_SECRET`. Do not copy any of these values into Git or share them in chat.
+The Supabase project **quicktasks** is in US East (N. Virginia). Its schema is recorded in `supabase/migrations/`; row level security is enabled on every application table. Vercel Production uses the secret `SUPABASE_DATABASE_URL` from the Supabase Session pooler. Keep the database password out of Git. The old Turso variables remain a fallback for local recovery only.
 
-The Turso variables are intentionally not enabled for Preview. Preview deployments need a separate test database (recommended) or a deliberate connection to production data before their backend will work. Keeping production data out of previews avoids test actions changing real marketplace data.
+`npm run migrate:sqlite-to-supabase` copies the local `backend/quicktasks.db` tables into an empty Supabase database in one Postgres transaction. It reads SQLite without modifying it and stops if any destination application table already contains rows. `npm run migrate:database` remains available for an older Turso-to-Supabase copy.
 
-The hosted database starts empty. The first request to `/api/tasks` creates the tables. This keeps the users, password hashes, and tasks in your computer's local database private. To check the live service, open [the health endpoint](https://quick-tasks-seven.vercel.app/api/health) and [the task API](https://quick-tasks-seven.vercel.app/api/tasks); the second should return an empty task list at first.
+Preview deployments should use a separate Supabase project or branch, not the production database.
 
-### Accept card payments through Squarespace
+The local SQLite development records have been copied to Supabase and their row counts verified. New account signup asks people to share precise browser location; exact coordinates are kept private and used to rank nearby tasks. Tasks without coordinates remain visible after located tasks.
 
-Create a **flexible amount Squarespace Pay Link** with card payments enabled, then set `SQUARESPACE_PAYMENT_URL` to its HTTPS URL in the deployment environment (and locally in `.env` if needed). When a task is completed, its poster sees a **Pay $X by card** button that opens the Squarespace checkout. The poster enters the displayed task amount at checkout. Squarespace Pay Links require an eligible Squarespace plan and a connected payment processor.
+### Stripe Connect, Payments, and Tax
 
-This is a hosted checkout handoff: Quick Tasks does not receive payment confirmation or mark tasks as paid, and the Squarespace merchant receives the funds. Set up payout arrangements with the task worker separately. Squarespace does not currently provide this app with a way to automatically prefill and reconcile each marketplace task's amount.
+Quick Tasks uses Accounts v2 Recipient accounts with Express dashboards and embedded onboarding. The poster pays after a worker accepts and before the worker can mark the task complete. Stripe processes the charge on the platform; after the poster approves completion, Quick Tasks creates a separate Connect transfer for the task amount minus its 10% fee. The platform also retains the calculated customer tax. Stripe reports the worker's transfer capability as active before checkout is enabled.
+
+This is a delayed marketplace transfer through Stripe Connect, not an escrow product. Confirm with Stripe that this exact payout model is approved for Quick Tasks before enabling live payments. Keep the platform's Stripe balance available while payments await poster approval; its automatic payout schedule can otherwise move money out before the later transfer. Card-only manual authorization is not used because card authorization windows are short compared with variable gig durations.
+
+Configure sandbox `STRIPE_SECRET_KEY` and `STRIPE_PUBLISHABLE_KEY`, three webhook signing secrets, `STRIPE_CONNECT_ACCOUNT_COUNTRY=US`, and `APP_BASE_URL` in local `.env` and Vercel Preview while developing. Keep Production without Stripe keys until a separate decision to use live mode. In production `APP_BASE_URL` must use HTTPS. The server pins Stripe API version `2026-12-16.endive`.
+
+For customer tax, Quick Tasks is configured as the tax-liable platform and task prices are tax-exclusive. The buyer enters the task service address; Stripe Tax calculates tax and links the calculation to the PaymentIntent. Payments are disabled until the platform has active Stripe Tax settings and a matching state registration, and a confirmed product tax code is configured for the task category in `STRIPE_TASK_TAX_CODES_JSON`. Select tax codes from Stripe's [Tax Codes API](https://docs.stripe.com/api/tax_codes.md) with tax guidance; do not use a guessed general services code. Stripe Tax only calculates in jurisdictions where the platform has an active registration. Registration obligations and taxability should be confirmed with a tax adviser.
+
+US worker tax reporting and 1099 form filing are separate from customer sales tax. Configure the Connect Tax Reporting product and form settings in Stripe Dashboard; Express accounts can view delivered forms there. The app records task payments, but it does not determine worker filing thresholds or tax-form eligibility.
+
+Stripe requires separate event destinations for snapshot and thin payloads. Configure these three sandbox destinations in Workbench, each with the QuickTasks HTTPS URL and its own signing secret:
+
+- **Your account, Snapshot** → `/api/payments/webhook`: `payment_intent.succeeded`, `payment_intent.payment_failed`, `charge.refunded`, `charge.dispute.created`, and `charge.dispute.closed`. Store its signing secret as `STRIPE_WEBHOOK_SECRET`.
+- **Your account, Thin** → `/api/payments/accounts-webhook`: `v2.core.account.updated`, `v2.core.account[requirements].updated`, and `v2.core.account[configuration.*].capability_status_updated`. Store its signing secret as `STRIPE_ACCOUNTS_WEBHOOK_SECRET`.
+- **Connected accounts, Snapshot** → `/api/payments/connect-webhook`: `payout.failed`. Store its signing secret as `STRIPE_CONNECT_WEBHOOK_SECRET`.
+
+Webhooks verify signatures and drive payment state. For local development, use Stripe CLI forwarding with the corresponding event format and route. A full refund before worker transfer refunds the platform charge; dispute creation reverses a worker transfer if already released, and a won dispute restores it.
+
+The platform pays Stripe processing fees and is liable for refunds, disputes, and connected account negative balances under this configuration. The 10% platform fee is calculated on the task amount before Stripe processing fees.
 
 ### Deploy future changes with GitHub
 

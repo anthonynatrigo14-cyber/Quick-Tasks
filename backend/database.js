@@ -10,6 +10,9 @@ const schema = `
         username TEXT NOT NULL UNIQUE,
         email TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
+        full_name TEXT NOT NULL DEFAULT '',
+        location_latitude REAL,
+        location_longitude REAL,
         bio TEXT DEFAULT '',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
@@ -21,6 +24,8 @@ const schema = `
         category TEXT DEFAULT 'Other',
         pay REAL NOT NULL,
         location TEXT NOT NULL,
+        location_latitude REAL,
+        location_longitude REAL,
         posted_by INTEGER NOT NULL,
         accepted_by INTEGER,
         status TEXT NOT NULL DEFAULT 'Available',
@@ -91,6 +96,53 @@ const schema = `
         rate_key TEXT PRIMARY KEY,
         hits INTEGER NOT NULL,
         reset_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS stripe_connected_accounts (
+        user_id INTEGER PRIMARY KEY,
+        stripe_account_id TEXT NOT NULL UNIQUE,
+        details_submitted INTEGER NOT NULL DEFAULT 0,
+        charges_enabled INTEGER NOT NULL DEFAULT 0,
+        payouts_enabled INTEGER NOT NULL DEFAULT 0,
+        transfers_active INTEGER NOT NULL DEFAULT 0,
+        recipient_transfer_status TEXT NOT NULL DEFAULT 'inactive',
+        requirements_json TEXT NOT NULL DEFAULT '{}',
+        account_version TEXT NOT NULL DEFAULT 'v1',
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS task_payments (
+        task_id INTEGER PRIMARY KEY,
+        stripe_session_id TEXT UNIQUE,
+        stripe_payment_intent_id TEXT,
+        stripe_transfer_id TEXT,
+        stripe_tax_calculation_id TEXT,
+        transfer_status TEXT NOT NULL DEFAULT 'held',
+        connected_account_id TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL,
+        tax_amount_cents INTEGER NOT NULL DEFAULT 0,
+        total_amount_cents INTEGER NOT NULL DEFAULT 0,
+        application_fee_cents INTEGER NOT NULL DEFAULT 0,
+        refund_amount_cents INTEGER NOT NULL DEFAULT 0,
+        tax_code TEXT,
+        tax_address_hash TEXT,
+        dispute_id TEXT,
+        currency TEXT NOT NULL DEFAULT 'usd',
+        status TEXT NOT NULL DEFAULT 'creating',
+        checkout_attempt INTEGER NOT NULL DEFAULT 0,
+        checkout_url TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (task_id) REFERENCES tasks(id),
+        CHECK (amount_cents > 0),
+        CHECK (status IN ('creating', 'pending', 'paid', 'failed', 'expired', 'refunded', 'disputed'))
+    );
+
+    CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+        event_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        processed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
 
     CREATE INDEX IF NOT EXISTS sessions_expires_at_idx
@@ -230,9 +282,52 @@ const schema = `
     END;
 `;
 
+async function initializeDatabase() {
+    await db.exec(schema);
+    const migrations = {
+        users: [
+            ["full_name", "TEXT NOT NULL DEFAULT ''"],
+            ["location_latitude", "REAL"],
+            ["location_longitude", "REAL"]
+        ],
+        tasks: [
+            ["location_latitude", "REAL"],
+            ["location_longitude", "REAL"]
+        ],
+        stripe_connected_accounts: [
+            ["recipient_transfer_status", "TEXT NOT NULL DEFAULT 'inactive'"],
+            ["requirements_json", "TEXT NOT NULL DEFAULT '{}'"],
+            ["account_version", "TEXT NOT NULL DEFAULT 'v1'"]
+        ],
+        task_payments: [
+            ["stripe_transfer_id", "TEXT"],
+            ["stripe_tax_calculation_id", "TEXT"],
+            ["transfer_status", "TEXT NOT NULL DEFAULT 'held'"],
+            ["tax_amount_cents", "INTEGER NOT NULL DEFAULT 0"],
+            ["total_amount_cents", "INTEGER NOT NULL DEFAULT 0"],
+            ["application_fee_cents", "INTEGER NOT NULL DEFAULT 0"],
+            ["refund_amount_cents", "INTEGER NOT NULL DEFAULT 0"],
+            ["tax_code", "TEXT"],
+            ["tax_address_hash", "TEXT"],
+            ["dispute_id", "TEXT"]
+        ]
+    };
+    for (const [table, columnsToAdd] of Object.entries(migrations)) {
+        const existing = await db.prepare(`PRAGMA table_info(${table})`).all();
+        const columnNames = new Set(existing.map(column => column.name));
+        for (const [column, definition] of columnsToAdd) {
+            if (!columnNames.has(column)) {
+                await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+            }
+        }
+    }
+}
+
 db.ready = db.unconfiguredProduction
-    ? Promise.reject(new Error("Turso Cloud is not configured for production."))
-    : db.remote ? db.exec(schema) : Promise.resolve(db.exec(schema));
+    ? Promise.reject(new Error("No hosted database is configured for production."))
+    : db.postgres
+        ? db.prepare("SELECT 1 AS ready").get().then(() => {})
+        : initializeDatabase();
 db.ready.then(
     () => console.log("Quick Tasks database is ready!"),
     () => {}

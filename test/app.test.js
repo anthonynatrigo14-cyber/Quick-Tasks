@@ -63,8 +63,11 @@ class BrowserSession {
             method: "POST",
             body: {
                 username,
+                fullName: `Test User ${username}`,
                 email: `${username}@example.test`,
-                password: "a-long-test-password"
+                password: "a-long-test-password",
+                latitude: 40.7128,
+                longitude: -74.006
             }
         });
     }
@@ -265,6 +268,14 @@ test("main account and marketplace flows work with isolated SQLite data", async 
     assert.deepEqual(Buffer.from(await receivedPhoto.arrayBuffer()), imageBytes);
     const outsiderCannotReadPhoto = await otherWorker.request(`/api/messages/${task.id}/${photoMessage.data.message.id}/image`);
     assert.equal(outsiderCannotReadPhoto.response.status, 404);
+
+    const unpaidCompletion = await worker.request(`/api/tasks/${task.id}/complete`, {
+        method: "PUT"
+    });
+    assert.equal(unpaidCompletion.response.status, 409);
+
+    await app.locals.db.prepare(`INSERT INTO task_payments (task_id, connected_account_id, amount_cents, status, transfer_status)
+        VALUES (?, ?, ?, 'paid', 'held')`).run(task.id, "acct_test_worker", Math.round(task.pay * 100));
 
     const completed = await worker.request(`/api/tasks/${task.id}/complete`, {
         method: "PUT"

@@ -4,8 +4,11 @@
   "description": "",
   "main": "server.js",
   "scripts": {
+    "build": "esbuild frontend/stripe-loader.js --bundle --format=iife --target=es2020 --outfile=public/stripe-loader.bundle.js",
     "start": "node backend/server.js",
     "dev": "node --watch backend/server.js",
+    "migrate:database": "node --env-file=.env.local scripts/migrate-turso-to-supabase.js",
+    "migrate:sqlite-to-supabase": "node --env-file=.env.local scripts/migrate-sqlite-to-supabase.js",
     "test": "node --test",
     "test:e2e": "playwright test"
   },
@@ -18,13 +21,18 @@
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",
+    "@stripe/connect-js": "^3.5.1",
+    "@stripe/stripe-js": "^10.5.1",
     "bcryptjs": "^3.0.3",
     "express": "^5.2.1",
     "express-rate-limit": "^8.7.5",
     "express-session": "^1.19.0",
-    "helmet": "^8.3.0"
+    "helmet": "^8.3.0",
+    "pg": "8.23.1",
+    "stripe": "^23.4.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1"
+    "@playwright/test": "^1.65.1",
+    "esbuild": "^0.28.2"
   }
 }

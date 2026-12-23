@@ -58,6 +58,17 @@
                     required
                 >
 
+                <label for="fullName">Full name</label>
+                <input
+                    id="fullName"
+                    type="text"
+                    placeholder="Your first and last name"
+                    autocomplete="name"
+                    minlength="2"
+                    maxlength="100"
+                    required
+                >
+
                 <label for="email">Email address</label>
                 <input
                     id="email"
@@ -98,9 +109,18 @@
                 <button id="backToAccount" class="signupBackButton" type="button">Back to account details</button>
 
                 <div class="signupIntro">
-                    <p class="eyebrow">STEP 2 - OPTIONAL</p>
-                    <h2>Make your profile yours</h2>
-                    <p>A little introduction helps neighbors know who they're working with.</p>
+                    <p class="eyebrow">STEP 2 - LOCATION &amp; PROFILE</p>
+                    <h2>Find tasks near you</h2>
+                    <p>Share your precise location so QuickTasks can show nearby work.</p>
+                </div>
+
+                <div class="locationRequestCard">
+                    <div>
+                        <h3>Precise location</h3>
+                        <p>Your coordinates are used to sort nearby tasks and place tasks you post. They stay private and never appear on your public profile.</p>
+                    </div>
+                    <button id="shareSignupLocation" class="secondaryButton" type="button">Share my precise location</button>
+                    <p id="signupLocationMessage" class="locationStatus" role="status" aria-live="polite">Location is required to create an account.</p>
                 </div>
 
                 <div class="signupPhotoEditor">
@@ -123,7 +143,7 @@
 
                 <p id="signupProfileMessage" class="signupStatus" role="status" aria-live="polite"></p>
                 <button id="finishCreateAccount" type="submit">Finish creating account</button>
-                <button id="skipProfileSetup" class="signupSkipButton" type="button">Skip profile setup</button>
+                <button id="skipProfileSetup" class="signupSkipButton" type="button">Skip photo and bio</button>
             </form>
 
             <section id="signupStepComplete" class="authSection signupStep signupComplete hidden" aria-live="polite">
@@ -172,6 +192,19 @@
         </div>
 
     </div>
+
+    <dialog id="locationConsentDialog" class="locationConsentDialog" aria-labelledby="locationDialogTitle">
+        <div class="locationDialogContent">
+            <p class="eyebrow">NEARBY TASKS</p>
+            <h2 id="locationDialogTitle">Use your precise location?</h2>
+            <p>QuickTasks will use your location to rank nearby tasks and place tasks you post. Your exact coordinates stay private and aren’t shown on your profile or task listings.</p>
+            <p id="locationDialogStatus" class="locationStatus" role="status" aria-live="polite"></p>
+            <div class="locationDialogActions">
+                <button id="cancelLocationConsent" class="secondaryButton" type="button">Not now</button>
+                <button id="confirmLocationConsent" type="button">Use my location</button>
+            </div>
+        </div>
+    </dialog>
 
 
     <script src="/app.js" defer></script>
