@@ -60,10 +60,10 @@ class DatabaseAdapter {
                 if (current?.kind === "local") {
                     return adapter.local.prepare(sql).get(...args);
                 }
+                if (adapter.postgres) return adapter.pgQuery(sql, args, current?.transaction).then(result => result.rows[0]);
                 if (!adapter.remote) {
                     return adapter.local.prepare(sql).get(...args);
                 }
-                if (adapter.postgres) return adapter.pgQuery(sql, args, current?.transaction).then(result => result.rows[0]);
                 const client = current?.transaction || adapter.client;
                 return client.execute({ sql, args }).then(result => result.rows[0]);
             },
@@ -75,10 +75,10 @@ class DatabaseAdapter {
                 if (current?.kind === "local") {
                     return adapter.local.prepare(sql).all(...args);
                 }
+                if (adapter.postgres) return adapter.pgQuery(sql, args, current?.transaction).then(result => result.rows);
                 if (!adapter.remote) {
                     return adapter.local.prepare(sql).all(...args);
                 }
-                if (adapter.postgres) return adapter.pgQuery(sql, args, current?.transaction).then(result => result.rows);
                 const client = current?.transaction || adapter.client;
                 return client.execute({ sql, args }).then(result => result.rows);
             },
@@ -90,9 +90,6 @@ class DatabaseAdapter {
                 if (current?.kind === "local") {
                     return adapter.local.prepare(sql).run(...args);
                 }
-                if (!adapter.remote) {
-                    return adapter.local.prepare(sql).run(...args);
-                }
                 if (adapter.postgres) {
                     let pgSql = sql;
                     if (/^\s*INSERT\s+INTO\s+(?:public\.)?(?:users|tasks|messages|notifications|ratings)\b/i.test(pgSql) && !/\bRETURNING\b/i.test(pgSql)) {
@@ -102,6 +99,9 @@ class DatabaseAdapter {
                         changes: result.rowCount,
                         lastInsertRowid: result.rows[0]?.id === undefined ? undefined : Number(result.rows[0].id)
                     }));
+                }
+                if (!adapter.remote) {
+                    return adapter.local.prepare(sql).run(...args);
                 }
                 const client = current?.transaction || adapter.client;
                 return client.execute({ sql, args }).then(result => ({
